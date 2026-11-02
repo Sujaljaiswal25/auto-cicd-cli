@@ -43,6 +43,18 @@ export class WebhookError extends CLIError {
   }
 }
 
+export const DEPLOY_ERROR_SUGGESTIONS = [
+  'Check the command path and that it is executable (e.g. `chmod +x deploy.sh`).',
+  'Use an absolute path, or a path relative to the deploy directory (`config set-deploy --cwd <dir> -- <command>`).',
+  'Run `auto-cicd-cli status` to see the saved deploy command.',
+];
+
+export class DeployError extends CLIError {
+  constructor(message: string, suggestions: string[] = []) {
+    super(message, suggestions.length > 0 ? suggestions : DEPLOY_ERROR_SUGGESTIONS, 'DEPLOY_ERROR');
+  }
+}
+
 export class ValidationError extends CLIError {
   constructor(message: string, suggestions: string[] = []) {
     super(message, suggestions, 'VALIDATION_ERROR');

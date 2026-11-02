@@ -507,7 +507,8 @@ src/
 │   ├── auth.service.ts       # GitHub OAuth + token verification
 │   ├── github.service.ts     # Repository fetching + permissions
 │   ├── webhook.service.ts    # Webhook CRUD via Octokit
-│   └── config.service.ts     # Configuration + credential storage
+│   ├── config.service.ts     # Configuration + credential storage
+│   └── deploy.service.ts     # Runs the deploy command (no shell, timeout, output streaming)
 ├── config/
 │   └── schema.ts             # Zod validation schemas
 ├── types/

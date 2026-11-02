@@ -37,12 +37,14 @@ auto-cicd-cli/
 │   │   ├── auth.service.ts    Device Flow login, token verify, logout
 │   │   ├── github.service.ts  getOctokit(), list/get repos, admin permission check
 │   │   ├── webhook.service.ts list/find/create/update/delete repo webhooks
-│   │   └── config.service.ts  Two conf stores (config + secrets), typed getters/setters
+│   │   ├── config.service.ts  Two conf stores (config + secrets), typed getters/setters
+│   │   └── deploy.service.ts  runDeploy(): spawn deploy command (no shell), stream lines, timeout/kill
 │   ├── config/schema.ts       All Zod schemas (host, route, port, protocol, branch, server, repo, deploy, cliConfig)
 │   ├── types/index.ts         Shared TS interfaces
 │   └── utils/
-│       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError
+│       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError, DeployError
 │       ├── http.ts            serve helpers: matchesRoute, MAX_BODY_BYTES, exceedsContentLength, toListenError
+│       ├── line-splitter.ts   createLineSplitter: stream chunks → lines (partial carry-over, 64 KB cap)
 │       ├── logger.ts          logger.{info,success,warn,error,step,header,kv,list}, maskSecret()
 │       ├── url.ts             normalizeRoute, validateHost, buildWebhookUrl, isSecureUrl
 │       └── validation.ts      inquirer validators + parseRepositoryString
@@ -116,6 +118,23 @@ auto-cicd-cli
    - Any unexpected exception in the handler → 500 (only if headers were not sent yet).
 4. `listen()` is awaited. Bind errors go through `toListenError()` (EADDRINUSE → "Port N is already in use", EACCES → permission error) and are reported as `CLIError`. **No process is killed.** Errors after a successful start are logged, set `exitCode = 1`, and close the server.
 - The server listens on all interfaces. It speaks plain HTTP only, so `https` setups need a reverse proxy (nginx/caddy) in front.
+
+### Deploy execution (`deploy.service.ts`)
+
+`deployService.runDeploy({ config, repo, branch, commit, onOutput })` → `Promise<DeployResult>`. **Not wired into `serve` yet.**
+
+- **Never rejects.** Every outcome resolves to `{ status, exitCode, signal, durationMs, startedAt, finishedAt, error? }`.
+  - `status` is `success` (exit 0), `failed` (non-zero exit or outside signal), `timeout`, or `error`.
+  - `error` is set only for `error`: the command couldn't be started, or something unexpected happened. It is a `DeployError` (a `CLIError` with suggestions).
+- **`spawn(command, args, { shell: false, stdio: ['ignore','pipe','pipe'] })`.** Never `exec` or `shell: true`.
+- **`cwd` is checked with `stat` before spawning.** A missing cwd would otherwise show up as `spawn <cmd> ENOENT`, which looks the same as "command not found".
+- **Environment:** `{ ...process.env, AUTO_CICD_REPO, AUTO_CICD_BRANCH, AUTO_CICD_COMMIT }`. `AUTO_CICD_COMMIT` is set only when `commit` is not null, and an inherited value is removed. The env is never logged. Errors never include args or env.
+- **Output:** stdout/stderr are decoded as UTF-8 and split into lines by `utils/line-splitter.ts`. Partial lines carry over between chunks, and lines are capped at 64 KB. Each line goes to `onOutput(stream, line)`. A throwing callback is ignored.
+- **Timeout:** after `timeoutSeconds`, SIGTERM, then SIGKILL after 10 s. Both durations can be overridden internally via `timeoutMs`/`killGraceMs` (tests only; no CLI flag or config field).
+  - **POSIX:** the child is spawned `detached`, so it leads its own process group, and signals go to the whole group (`process.kill(-pid)`). Grandchildren such as `npm run` → `sh` → `node` are stopped too. When a timed-out deploy finishes, the group gets a final SIGKILL.
+  - **Windows:** `child.kill()` on the direct child only.
+- **Background processes on success are left running.** The service resolves on `close`. If `exit` fired but the pipes are still held open (for example a backgrounded server), it waits 5 s, destroys the pipes and resolves.
+- **⚠ Ctrl+C on `serve` no longer reaches a running deploy automatically.** It runs in its own process group on POSIX. Shutdown handling (stopping or awaiting running deploys when `serve` exits) comes in Phase 5.
 
 ## Configuration storage (`config.service.ts`)
 
