@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { Command } from 'commander';
 import { loginCommand } from './commands/login.js';
 import { logoutCommand } from './commands/logout.js';
@@ -9,12 +10,15 @@ import { serveCommand } from './commands/serve.js';
 import { logger } from './utils/logger.js';
 import { CLIError } from './utils/errors.js';
 
+// '../package.json' resolves correctly from both src/index.ts (tsx) and dist/index.js (built).
+const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+
 const program = new Command();
 
 program
   .name('auto-cicd-cli')
   .description('Production-ready CLI tool for GitHub authentication, repository webhook setup, and CI/CD pipeline management')
-  .version('1.0.0');
+  .version(version);
 
 // auto-cicd-cli login
 program

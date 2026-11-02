@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import Conf from 'conf';
 import { CLIConfig, AuthCredentials, ServerConfig, RepositoryConfig } from '../types/index.js';
 import { cliConfigSchema } from '../config/schema.js';
@@ -7,19 +8,29 @@ import { normalizeRoute } from '../utils/url.js';
 const CONFIG_NAME = 'gh-webhook-cli-config';
 const SECRETS_NAME = 'gh-webhook-cli-secrets';
 
+export interface ConfigServiceOptions {
+  /**
+   * Base directory for the stores. Each store gets its own subdirectory so
+   * config and secrets never share a file. Omit to use the default OS location.
+   */
+  cwd?: string;
+}
+
 export class ConfigService {
   private configStore: Conf<Record<string, unknown>>;
   private secretsStore: Conf<Record<string, unknown>>;
 
-  constructor() {
+  constructor(options: ConfigServiceOptions = {}) {
     this.configStore = new Conf({
       projectName: CONFIG_NAME,
       configFileMode: 0o600,
+      ...(options.cwd ? { cwd: join(options.cwd, CONFIG_NAME) } : {}),
     });
 
     this.secretsStore = new Conf({
       projectName: SECRETS_NAME,
       configFileMode: 0o600,
+      ...(options.cwd ? { cwd: join(options.cwd, SECRETS_NAME) } : {}),
     });
   }
 

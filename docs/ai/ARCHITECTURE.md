@@ -1,0 +1,151 @@
+# Architecture
+
+## Tech stack
+
+| Concern | Library |
+|---------|---------|
+| CLI framework | `commander` v13 |
+| Interactive prompts | `@inquirer/prompts` v7 (`input`, `select`, `confirm`, `password`) |
+| GitHub auth | `@octokit/auth-oauth-device` (Device Flow) |
+| GitHub API | `@octokit/rest` v21 |
+| Persistence | `conf` v13 (JSON files in OS config dir) |
+| Validation | `zod` v3 |
+| Output | `chalk` v5, `ora` v8 spinners |
+| Port recovery | `kill-port` (typed locally in `src/types/kill-port.d.ts`) |
+| Env | `dotenv` (loaded in `auth.service.ts` for `GITHUB_CLIENT_ID`) |
+| Build / run / test | `tsup` (ESM bundle), `tsx` (dev), `vitest` |
+
+Runtime: Node ≥ 20, `"type": "module"`.
+
+## Directory map
+
+```
+auto-cicd-cli/
+├── src/
+│   ├── index.ts               Commander program: registers every command + global error handlers
+│   ├── dev-receiver.ts        Standalone debug webhook receiver (not bundled, not part of the CLI)
+│   ├── commands/              One file per command. UI layer: prompts, spinners, printing
+│   │   ├── login.ts           loginCommand
+│   │   ├── logout.ts          logoutCommand
+│   │   ├── setup.ts           setupCommand: full wizard (auth → repo → server → webhook)
+│   │   ├── webhook.ts         webhookCreateCommand + shared prompts:
+│   │   │                        promptRepositorySelection(), promptServerConfig()
+│   │   ├── config.ts          setIp/setPort/setRoute/setBranch/clearSecret commands
+│   │   ├── status.ts          statusCommand: local config + remote webhook check
+│   │   └── serve.ts           serveCommand: node:http receiver, HMAC verify, branch match
+│   ├── services/              Business logic and I/O. Singletons. No prompts.
+│   │   ├── auth.service.ts    Device Flow login, token verify, logout
+│   │   ├── github.service.ts  getOctokit(), list/get repos, admin permission check
+│   │   ├── webhook.service.ts list/find/create/update/delete repo webhooks
+│   │   └── config.service.ts  Two conf stores (config + secrets), typed getters/setters
+│   ├── config/schema.ts       All Zod schemas (host, route, port, protocol, branch, server, repo, cliConfig)
+│   ├── types/index.ts         Shared TS interfaces
+│   └── utils/
+│       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError
+│       ├── logger.ts          logger.{info,success,warn,error,step,header,kv,list}, maskSecret()
+│       ├── url.ts             normalizeRoute, validateHost, buildWebhookUrl, isSecureUrl
+│       └── validation.ts      inquirer validators + parseRepositoryString
+├── tests/                     vitest specs (excluded from tsconfig)
+├── scripts/restart-receiver.mjs   kills port then respawns dev-receiver
+├── tsup.config.ts             entry src/index.ts → dist/index.js with #!/usr/bin/env node
+└── package.json               bin: auto-cicd-cli → dist/index.js
+```
+
+## Dependency direction
+
+```
+index.ts ──► commands/* ──► services/* ──► config/schema.ts ──► utils/url.ts
+                 │               │
+                 └──► utils/* ◄──┘
+```
+
+- `webhook.service` depends on `github.service` (for `getOctokit()`), which depends on `config.service` (for the token).
+- `auth.service` depends on `config.service`.
+- `setup.ts` reuses `promptRepositorySelection` / `promptServerConfig` from `commands/webhook.ts`.
+
+## CLI command tree
+
+```
+auto-cicd-cli
+├── login                     authService.login()
+├── logout                    authService.logout()
+├── setup                     wizard (see flow below)
+├── status                    prints config, checks remote webhook
+├── serve [-p, --port <n>]    starts receiver
+├── webhook
+│   └── create                same flow as setup, slightly different output
+└── config
+    ├── set-ip <vps_ip>
+    ├── set-port <port|none>
+    ├── set-route <route>
+    ├── set-branch <branch>   requires repository already configured
+    └── clear-secret
+```
+
+## Key flows
+
+### Login (`auth.service.ts`)
+1. `createOAuthDeviceAuth({ clientId, scopes: ['repo','read:user','admin:repo_hook'] })`
+2. `onVerification` prints the URL and user code. The library polls until authorized.
+3. The token is verified via `octokit.rest.users.getAuthenticated()`.
+4. `configService.saveCredentials(...)` (secrets store) and `configService.setUsername(login)` (config store).
+- Client ID: `process.env.GITHUB_CLIENT_ID`, falling back to the hardcoded `DEFAULT_CLIENT_ID`.
+- `getAuthenticatedUser()` returns `null` (never throws) when there is no token or the token is invalid. It makes a live API call every time.
+
+### Setup / webhook create (`setup.ts`, `webhook.ts`)
+1. Ensure auth (login if `getAuthenticatedUser()` is null).
+2. `promptRepositorySelection()`: lists up to 100 repos (single page, sorted by updated) plus a manual `owner/repo` option. Saves to config.
+3. `promptServerConfig()`: host, protocol (warns on http), port, route, optional secret. Saves the server config. Saves the secret, or **clears** it if the user declines.
+4. `buildWebhookUrl(protocol, host, port, route)`.
+5. `webhookService.findWebhookByUrl()`: if a match exists, offers keep / update / delete & recreate.
+6. `webhookService.createWebhook()` with events `['push','pull_request']`, `content_type: json`, `insecure_ssl: '1'` when the URL is http.
+
+### Serve (`serve.ts`)
+1. Reads `config.server` (throws `CLIError` if no host) and `config.repository.branch` (default `'main'`).
+2. Port precedence: `--port` → `server.port` → 443/80 based on protocol.
+3. `node:http` server. For each request it buffers the body, then:
+   - `req.url !== route` → 404
+   - if a secret is configured: verifies `x-hub-signature-256` with HMAC-SHA256 + `timingSafeEqual`, otherwise 401
+   - JSON-parses and pretty-prints the payload
+   - if `x-github-event === 'push'` and `ref` is `refs/heads/<deployBranch>`: logs a deploy trigger (**hook point for actually running a deploy**)
+   - responds `200 {"ok":true}`
+4. On `EADDRINUSE`: `killPort(port)` then listens again (once).
+- The server listens on all interfaces. It speaks plain HTTP only, so `https` setups need a reverse proxy (nginx/caddy) in front.
+
+## Configuration storage (`config.service.ts`)
+
+Two separate `conf` stores, both created with `configFileMode: 0o600`:
+
+| Store | `projectName` | Contents |
+|-------|---------------|----------|
+| config | `gh-webhook-cli-config` | `{ github: {username}, repository: {owner,name,branch?}, server: {protocol,host,port,route} }`, validated by `cliConfigSchema` |
+| secrets | `gh-webhook-cli-secrets` | flat keys: `accessToken`, `tokenType`, `scope`, `createdAt`, `webhookSecret` |
+
+File locations (`conf` default `<projectName>-nodejs`):
+- Windows: `%APPDATA%\gh-webhook-cli-config-nodejs\Config\config.json` (same pattern for secrets)
+- macOS: `~/Library/Preferences/gh-webhook-cli-config-nodejs/config.json`
+- Linux: `~/.config/gh-webhook-cli-config-nodejs/config.json`
+
+Behavior:
+- `getConfig()` safe-parses the store and returns `{}` if invalid.
+- `saveConfig(partial)` does a one-level-deep merge per section (`github`, `repository`, `server`), validates, then overwrites the whole store. It throws `ConfigError` if invalid.
+- `setVPSHost`, `setPort`, and `setWebhookRoute` create a default server `{protocol:'http', host:'', port:null, route:'/github-webhook'}` if none exists. Note: `host:''` fails `hostSchema`, so calling `setPort` or `setRoute` before `set-ip` on an empty config throws `ConfigError`.
+- Secrets are stored in plaintext JSON. Only the file mode protects them, and that is a no-op on Windows.
+
+## Webhook URL rules (`utils/url.ts`)
+- `normalizeRoute`: trims, adds a leading `/`, strips one trailing `/`. Empty input becomes `/github-webhook`.
+- `buildWebhookUrl`: wraps IPv6 in `[]` and omits the port when it is null, 80 (http), or 443 (https).
+- `validateHost`: IPv4, IPv6, `localhost`, or FQDN regex (TLD must be ≥2 letters, so single-label hosts other than localhost fail).
+- `findWebhookByUrl` compares URLs after trimming and stripping one trailing slash. The comparison is case-sensitive.
+
+## GitHub API surface used
+
+| Octokit call | Where |
+|--------------|-------|
+| `users.getAuthenticated` | auth.service `verifyToken` |
+| `repos.listForAuthenticatedUser` (per_page 100, no pagination) | github.service |
+| `repos.get` | github.service (`getRepository`, `checkAdminPermissions`, which is currently unused by commands) |
+| `repos.listWebhooks` (per_page 100) | webhook.service |
+| `repos.createWebhook` / `updateWebhook` / `deleteWebhook` | webhook.service |
+
+Error mapping: HTTP status 403/404/422 on Octokit errors map to `WebhookError` with specific suggestions. Everything else gets a generic message.
