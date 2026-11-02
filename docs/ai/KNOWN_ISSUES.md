@@ -7,9 +7,6 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 1. **Tests wipe real user config.** `tests/config.service.test.ts` calls `new ConfigService().clearAll()` against the real `gh-webhook-cli-config` / `gh-webhook-cli-secrets` stores. Running `npm test` logs the developer out and erases their saved repo and server settings. Fix idea: let `ConfigService` accept a `cwd` or `projectName` option and pass a temp dir in tests.
 2. **Invalid stored config silently becomes `{}`.** `getConfig()` swallows schema failures. Any non-optional field added to `cliConfigSchema` effectively resets every existing user.
 3. **`setPort` / `setRoute` on an empty config throw.** They build a default server with `host: ''`, which fails `hostSchema` inside `saveConfig`, so the user sees "Failed to save configuration: invalid schema format." The error doesn't tell them to run `set-ip` first.
-4. **`serve` route matching is exact on `req.url`.** A query string (`/hook?x=1`) or a trailing slash gives a 404. The HTTP method isn't checked either, so `GET /route` is processed like a delivery.
-5. **`serve` error handling differs from other commands.** It `throw`s `CLIError` instead of catching it, so the global `uncaughtException` handler in `index.ts` prints it and calls `process.exit(1)`. The `httpServer.once('error')` handler re-throws non-`EADDRINUSE` errors from inside an async callback.
-6. **The EADDRINUSE handler kills whatever process holds the port**, and only retries once (`once`). That could be an unrelated service.
 7. **The webhook secret can be dropped on update.** `promptServerConfig()` clears the saved secret when the user declines. `updateWebhook` only sends `secret` when one is provided, and GitHub replaces `config` wholesale, so an update without a secret likely removes the secret on GitHub too.
 
 ## Bugs / inconsistencies

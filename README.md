@@ -281,10 +281,13 @@ Events:
 
 The `serve` command starts an HTTP server on your VPS that:
 
-- **Listens** on the configured route and port for incoming GitHub webhook deliveries
+- **Listens** on the configured route and port for incoming GitHub webhook deliveries (only `POST`; other methods get `405`). The query string is ignored and a trailing slash is allowed.
+- **Limits** request bodies to 5 MB (larger requests get `413`)
 - **Verifies** payload signatures using HMAC-SHA256 (when a webhook secret is configured)
-- **Detects** push events to your deploy branch and logs a deploy trigger
-- **Auto-recovers** if the port is already in use (kills the stale process automatically)
+- **Requires JSON**: the webhook content type must be `application/json`. Other bodies get `400`.
+- **Answers** GitHub's `ping` event with `200 {"ok":true,"pong":true}`
+- **Detects** push events to your deploy branch and logs a deploy trigger (branch deletions are ignored)
+- **Never kills other processes**: if the port is already in use, it exits with an error. Pick another port with `--port`, or stop the process using it.
 
 ### Running on a VPS
 
@@ -493,6 +496,7 @@ src/
 │   └── index.ts              # TypeScript interfaces
 └── utils/
     ├── errors.ts             # Custom error classes (CLIError, GitHubAuthError, etc.)
+    ├── http.ts               # serve helpers: route matching, body limit, listen errors
     ├── logger.ts             # Chalk-styled logging + secret masking
     ├── url.ts                # URL building, route normalization, host validation
     └── validation.ts         # Input validation helpers

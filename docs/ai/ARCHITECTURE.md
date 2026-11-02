@@ -11,7 +11,7 @@
 | Persistence | `conf` v13 (JSON files in OS config dir) |
 | Validation | `zod` v3 |
 | Output | `chalk` v5, `ora` v8 spinners |
-| Port recovery | `kill-port` (typed locally in `src/types/kill-port.d.ts`) |
+| Port recovery | `kill-port` (typed locally in `src/types/kill-port.d.ts`). Used only by `scripts/restart-receiver.mjs`, not by `serve` |
 | Env | `dotenv` (loaded in `auth.service.ts` for `GITHUB_CLIENT_ID`) |
 | Build / run / test | `tsup` (ESM bundle), `tsx` (dev), `vitest` |
 
@@ -42,6 +42,7 @@ auto-cicd-cli/
 │   ├── types/index.ts         Shared TS interfaces
 │   └── utils/
 │       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError
+│       ├── http.ts            serve helpers: matchesRoute, MAX_BODY_BYTES, exceedsContentLength, toListenError
 │       ├── logger.ts          logger.{info,success,warn,error,step,header,kv,list}, maskSecret()
 │       ├── url.ts             normalizeRoute, validateHost, buildWebhookUrl, isSecureUrl
 │       └── validation.ts      inquirer validators + parseRepositoryString
@@ -101,15 +102,19 @@ auto-cicd-cli
 6. `webhookService.createWebhook()` with events `['push','pull_request']`, `content_type: json`, `insecure_ssl: '1'` when the URL is http.
 
 ### Serve (`serve.ts`)
-1. Reads `config.server` (throws `CLIError` if no host) and `config.repository.branch` (default `'main'`).
+1. Reads `config.server` (a `CLIError` if no host) and `config.repository.branch` (default `'main'`). Uses the standard command pattern: catches errors, `logger.error(err)`, `process.exitCode = 1`. No throw, no `process.exit`.
 2. Port precedence: `--port` → `server.port` → 443/80 based on protocol.
-3. `node:http` server. For each request it buffers the body, then:
-   - `req.url !== route` → 404
-   - if a secret is configured: verifies `x-hub-signature-256` with HMAC-SHA256 + `timingSafeEqual`, otherwise 401
-   - JSON-parses and pretty-prints the payload
-   - if `x-github-event === 'push'` and `ref` is `refs/heads/<deployBranch>`: logs a deploy trigger (**hook point for actually running a deploy**)
+3. `node:http` server. Checks run in this order for each request:
+   - method is not `POST` → 405 with `Allow: POST`
+   - `matchesRoute(req.url, route)` (`utils/http.ts`) is false → 404. It compares the pathname only, ignores the query, and allows one trailing slash.
+   - body is larger than `MAX_BODY_BYTES` (5 MB) → 413, checked against `Content-Length` and while streaming. The request is destroyed after the response is flushed.
+   - if a secret is configured: `verifySignature(rawBody, secret, header)` (`utils/signature.ts`) over the raw bytes, otherwise 401
+   - JSON parse fails → 400. Valid JSON that is not an object → 400. The body is never printed for these.
+   - `ping` → `200 {"ok":true,"pong":true}`
+   - `push` where `isDeployablePush(...)` (`utils/push.ts`) is true: logs a deploy trigger (**hook point for actually running a deploy**). A deletion of the deploy branch is logged as ignored.
    - responds `200 {"ok":true}`
-4. On `EADDRINUSE`: `killPort(port)` then listens again (once).
+   - Any unexpected exception in the handler → 500 (only if headers were not sent yet).
+4. `listen()` is awaited. Bind errors go through `toListenError()` (EADDRINUSE → "Port N is already in use", EACCES → permission error) and are reported as `CLIError`. **No process is killed.** Errors after a successful start are logged, set `exitCode = 1`, and close the server.
 - The server listens on all interfaces. It speaks plain HTTP only, so `https` setups need a reverse proxy (nginx/caddy) in front.
 
 ## Configuration storage (`config.service.ts`)
