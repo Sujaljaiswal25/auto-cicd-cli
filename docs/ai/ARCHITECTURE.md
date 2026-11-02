@@ -38,7 +38,7 @@ auto-cicd-cli/
 │   │   ├── github.service.ts  getOctokit(), list/get repos, admin permission check
 │   │   ├── webhook.service.ts list/find/create/update/delete repo webhooks
 │   │   └── config.service.ts  Two conf stores (config + secrets), typed getters/setters
-│   ├── config/schema.ts       All Zod schemas (host, route, port, protocol, branch, server, repo, cliConfig)
+│   ├── config/schema.ts       All Zod schemas (host, route, port, protocol, branch, server, repo, deploy, cliConfig)
 │   ├── types/index.ts         Shared TS interfaces
 │   └── utils/
 │       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError
@@ -123,7 +123,7 @@ Two separate `conf` stores, both created with `configFileMode: 0o600`:
 
 | Store | `projectName` | Contents |
 |-------|---------------|----------|
-| config | `gh-webhook-cli-config` | `{ github: {username}, repository: {owner,name,branch?}, server: {protocol,host,port,route} }`, validated by `cliConfigSchema` |
+| config | `gh-webhook-cli-config` | `{ github: {username}, repository: {owner,name,branch?}, server: {protocol,host,port,route}, deploy?: {command,args,cwd?,timeoutSeconds} }`, validated by `cliConfigSchema` |
 | secrets | `gh-webhook-cli-secrets` | flat keys: `accessToken`, `tokenType`, `scope`, `createdAt`, `webhookSecret` |
 
 File locations (`conf` default `<projectName>-nodejs`):
@@ -133,7 +133,10 @@ File locations (`conf` default `<projectName>-nodejs`):
 
 Behavior:
 - `getConfig()` safe-parses the store and returns `{}` if invalid.
-- `saveConfig(partial)` does a one-level-deep merge per section (`github`, `repository`, `server`), validates, then overwrites the whole store. It throws `ConfigError` if invalid.
+- `saveConfig(partial)` does a one-level-deep merge per section (`github`, `repository`, `server`, `deploy`), validates, then overwrites the whole store. It throws `ConfigError` if invalid.
+- `deploy` is optional. Its schema (`deployConfigSchema`) applies defaults `args: []` and `timeoutSeconds: 600`. `command` is trimmed and non-empty, with no `\r`, `\n` or `\0`. `cwd` must be absolute by POSIX or Windows rules. `timeoutSeconds` is an integer from 10 to 3600.
+- `setDeployConfig()` **replaces** the section (no merge). It validates the full resulting config and writes it once, so a failure leaves the stored config untouched. `clearDeployConfig()` deletes the key directly and returns whether one existed. `saveConfig` can't remove a section.
+- Deploy args are plain config, not secrets. `status` prints them.
 - `setVPSHost`, `setPort`, and `setWebhookRoute` create a default server `{protocol:'http', host:'', port:null, route:'/github-webhook'}` if none exists. Note: `host:''` fails `hostSchema`, so calling `setPort` or `setRoute` before `set-ip` on an empty config throws `ConfigError`.
 - Secrets are stored in plaintext JSON. Only the file mode protects them, and that is a no-op on Windows.
 

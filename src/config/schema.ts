@@ -1,3 +1,4 @@
+import { posix, win32 } from 'node:path';
 import { z } from 'zod';
 import { validateHost, normalizeRoute } from '../utils/url.js';
 
@@ -43,6 +44,47 @@ export const repositoryConfigSchema = z.object({
   branch: branchSchema.optional(),
 });
 
+export const DEFAULT_DEPLOY_TIMEOUT_SECONDS = 600;
+
+export const deployCommandSchema = z
+  .string()
+  .trim()
+  .min(1, 'Deploy command cannot be empty.')
+  .refine((val) => !/[\r\n]/.test(val), { message: 'Deploy command must not contain newline characters.' })
+  .refine((val) => !val.includes('\0'), { message: 'Deploy command must not contain null bytes.' });
+
+export const deployArgsSchema = z
+  .array(
+    z.string().refine((val) => !val.includes('\0'), { message: 'Deploy arguments must not contain null bytes.' })
+  )
+  .default([]);
+
+/** Absolute by POSIX or Windows rules, so a Linux VPS path can be set from a Windows machine and vice versa. */
+export const deployCwdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Deploy working directory cannot be empty.')
+  .refine((val) => posix.isAbsolute(val) || win32.isAbsolute(val), {
+    message: 'Deploy working directory must be an absolute path (e.g. /srv/app).',
+  });
+
+export const deployTimeoutSchema = z
+  .number({ invalid_type_error: 'Deploy timeout must be a number of seconds.' })
+  .int('Deploy timeout must be a whole number of seconds.')
+  .min(10, 'Deploy timeout must be between 10 and 3600 seconds.')
+  .max(3600, 'Deploy timeout must be between 10 and 3600 seconds.')
+  .default(DEFAULT_DEPLOY_TIMEOUT_SECONDS);
+
+export const deployConfigSchema = z.object({
+  command: deployCommandSchema,
+  args: deployArgsSchema,
+  cwd: deployCwdSchema.optional(),
+  timeoutSeconds: deployTimeoutSchema,
+});
+
+/** Deploy config as accepted from the user, before defaults (`args`, `timeoutSeconds`) are applied. */
+export type DeployConfigInput = z.input<typeof deployConfigSchema>;
+
 export const cliConfigSchema = z.object({
   github: z
     .object({
@@ -51,6 +93,7 @@ export const cliConfigSchema = z.object({
     .optional(),
   repository: repositoryConfigSchema.optional(),
   server: serverConfigSchema.optional(),
+  deploy: deployConfigSchema.optional(),
 });
 
 export const webhookUrlSchema = z

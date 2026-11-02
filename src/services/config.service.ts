@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import Conf from 'conf';
-import { CLIConfig, AuthCredentials, ServerConfig, RepositoryConfig } from '../types/index.js';
-import { cliConfigSchema } from '../config/schema.js';
+import { CLIConfig, AuthCredentials, ServerConfig, RepositoryConfig, DeployConfig } from '../types/index.js';
+import { cliConfigSchema, deployConfigSchema, DeployConfigInput } from '../config/schema.js';
 import { ConfigError } from '../utils/errors.js';
 import { normalizeRoute } from '../utils/url.js';
 
@@ -51,6 +51,7 @@ export class ConfigService {
       github: newConfig.github ? { ...current.github, ...newConfig.github } : current.github,
       repository: newConfig.repository ? { ...current.repository, ...newConfig.repository } : current.repository,
       server: newConfig.server ? { ...current.server, ...newConfig.server } : current.server,
+      deploy: newConfig.deploy ? { ...current.deploy, ...newConfig.deploy } : current.deploy,
     };
 
     const parseResult = cliConfigSchema.safeParse(merged);
@@ -155,6 +156,41 @@ export class ConfigService {
     const repository: RepositoryConfig = { ...config.repository, branch };
     this.saveConfig({ repository });
     return repository;
+  }
+
+  /** Return the saved deploy configuration, or undefined if none is set. */
+  public getDeployConfig(): DeployConfig | undefined {
+    return this.getConfig().deploy;
+  }
+
+  /**
+   * Replace (not merge) the deploy section. The full resulting config is validated
+   * before a single write, so a failure leaves the previously saved config untouched.
+   */
+  public setDeployConfig(deploy: DeployConfigInput): DeployConfig {
+    const deployResult = deployConfigSchema.safeParse(deploy);
+    if (!deployResult.success) {
+      const msg = deployResult.error.errors[0]?.message || 'invalid deploy configuration.';
+      throw new ConfigError(`Failed to save deploy configuration: ${msg}`, [
+        'Run `auto-cicd-cli config set-deploy --help` for usage.',
+      ]);
+    }
+
+    const next: CLIConfig = { ...this.getConfig(), deploy: deployResult.data };
+    const parseResult = cliConfigSchema.safeParse(next);
+    if (!parseResult.success) {
+      throw new ConfigError('Failed to save configuration: invalid schema format.');
+    }
+
+    this.configStore.store = parseResult.data as Record<string, unknown>;
+    return deployResult.data;
+  }
+
+  /** Remove the deploy section. Returns true if one was configured. */
+  public clearDeployConfig(): boolean {
+    const existed = this.configStore.has('deploy');
+    this.configStore.delete('deploy');
+    return existed;
   }
 
   public setUsername(username: string): void {

@@ -214,6 +214,24 @@ Granular configuration commands to update individual settings without re-running
 | `config set-route <route>` | Save webhook endpoint route | `auto-cicd-cli config set-route /github-webhook` |
 | `config set-branch <branch>` | Set deploy trigger branch | `auto-cicd-cli config set-branch main` |
 | `config clear-secret` | Remove saved webhook secret | `auto-cicd-cli config clear-secret` |
+| `config set-deploy <command> [args...] [--cwd <dir>] [--timeout <seconds>]` | Save the deploy command (replaces any previous one) | `auto-cicd-cli config set-deploy --cwd /srv/app -- npm run deploy` |
+| `config clear-deploy` | Remove the saved deploy command | `auto-cicd-cli config clear-deploy` |
+
+#### Deploy command
+
+`config set-deploy` saves the command that will run when a push to the deploy branch arrives.
+
+- The command runs **directly, without a shell**. Pipes, `&&`, `$VAR` and globs are not interpreted. If you need them, put them in a script (for example `./deploy.sh`) and set that as the command.
+- **Put options first, then `--`, then the command and its args.** Without `--`, an arg that starts with a dash (such as `--prod`) is treated as an option of `set-deploy` and rejected:
+
+  ```bash
+  auto-cicd-cli config set-deploy --cwd /srv/app --timeout 900 -- npm run deploy --prod
+  ```
+- `--cwd` must be an absolute path (POSIX like `/srv/app`, or Windows like `C:\app`). If it doesn't exist on the machine where you run `set-deploy`, you get a warning but it is still saved, so you can configure a VPS path from your laptop. Without `--cwd`, the command runs in the directory where `serve` is started.
+- `--timeout` is in seconds, from 10 to 3600. The default is 600.
+- Running `set-deploy` again replaces the whole deploy configuration. Options you leave out go back to their defaults.
+
+> **Don't put secrets in deploy args.** They are stored in plain text in the config file and shown by `auto-cicd-cli status`. Set secrets as environment variables on your VPS instead.
 
 ---
 
@@ -483,7 +501,7 @@ src/
 │   ├── setup.ts              # Interactive setup wizard
 │   ├── status.ts             # Display current config & webhook status
 │   ├── webhook.ts            # Webhook create with duplicate detection
-│   ├── config.ts             # set-ip, set-port, set-route, set-branch, clear-secret
+│   ├── config.ts             # set-ip, set-port, set-route, set-branch, clear-secret, set-deploy, clear-deploy
 │   └── serve.ts              # HTTP webhook receiver server
 ├── services/
 │   ├── auth.service.ts       # GitHub OAuth + token verification

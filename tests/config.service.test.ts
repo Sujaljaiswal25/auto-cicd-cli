@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ConfigService } from '../src/services/config.service.js';
+import { ConfigError } from '../src/utils/errors.js';
 
 describe('ConfigService', () => {
   let service: ConfigService;
@@ -76,5 +77,68 @@ describe('ConfigService', () => {
     const config = service.getConfig();
     expect(config.server?.host).toBe('192.168.1.100');
     expect(config.server?.route).toBe('/github-webhook');
+  });
+
+  describe('deploy config', () => {
+    it('is undefined by default', () => {
+      expect(service.getDeployConfig()).toBeUndefined();
+    });
+
+    it('round-trips with defaults applied', () => {
+      const saved = service.setDeployConfig({ command: 'npm', args: ['run', 'deploy'] });
+      expect(saved).toEqual({ command: 'npm', args: ['run', 'deploy'], timeoutSeconds: 600 });
+      expect(service.getDeployConfig()).toEqual(saved);
+    });
+
+    it('replaces instead of merging (an omitted cwd is removed)', () => {
+      service.setDeployConfig({ command: './deploy.sh', cwd: '/srv/app', timeoutSeconds: 900 });
+      service.setDeployConfig({ command: 'npm', args: ['run', 'build'] });
+
+      expect(service.getDeployConfig()).toEqual({ command: 'npm', args: ['run', 'build'], timeoutSeconds: 600 });
+    });
+
+    it('throws ConfigError on invalid input and keeps the previous deploy and other sections', () => {
+      service.setVPSHost('10.0.0.1');
+      const previous = service.setDeployConfig({ command: './deploy.sh', cwd: '/srv/app' });
+
+      expect(() => service.setDeployConfig({ command: 'npm', cwd: 'relative/dir' })).toThrow(ConfigError);
+      expect(() => service.setDeployConfig({ command: 'npm\nrm', args: [] })).toThrow(ConfigError);
+      expect(() => service.setDeployConfig({ command: 'npm', timeoutSeconds: 5 })).toThrow(ConfigError);
+
+      expect(service.getDeployConfig()).toEqual(previous);
+      expect(service.getConfig().server?.host).toBe('10.0.0.1');
+    });
+
+    it('clearDeployConfig removes only deploy and reports whether it existed', () => {
+      service.setVPSHost('10.0.0.1');
+      service.setRepository({ owner: 'me', name: 'repo' });
+      service.setDeployConfig({ command: 'npm' });
+
+      expect(service.clearDeployConfig()).toBe(true);
+      expect(service.getDeployConfig()).toBeUndefined();
+      expect(service.getConfig().server?.host).toBe('10.0.0.1');
+      expect(service.getConfig().repository).toEqual({ owner: 'me', name: 'repo' });
+
+      expect(service.clearDeployConfig()).toBe(false);
+    });
+
+    it('is kept when other sections are updated', () => {
+      const deploy = service.setDeployConfig({ command: 'npm', args: ['run', 'deploy'], cwd: '/srv/app' });
+      service.setUsername('someone');
+      service.setVPSHost('10.0.0.2');
+
+      expect(service.getDeployConfig()).toEqual(deploy);
+    });
+
+    it('is stored in the config file, never in the secrets file', () => {
+      service.setDeployConfig({ command: 'npm', args: ['run', 'deploy-marker'] });
+
+      const configRaw = fs.readFileSync(path.join(tmpDir, 'gh-webhook-cli-config', 'config.json'), 'utf8');
+      const secretsFile = path.join(tmpDir, 'gh-webhook-cli-secrets', 'config.json');
+      expect(configRaw).toContain('deploy-marker');
+      if (fs.existsSync(secretsFile)) {
+        expect(fs.readFileSync(secretsFile, 'utf8')).not.toContain('deploy-marker');
+      }
+    });
   });
 });
