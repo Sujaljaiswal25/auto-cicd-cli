@@ -5,13 +5,31 @@ import { normalizeRoute } from '../utils/url.js';
 import { CLIError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 import { verifySignature } from '../utils/signature.js';
-import { isDeployablePush } from '../utils/push.js';
+import { extractCommitSha, isDeployablePush } from '../utils/push.js';
 import { MAX_BODY_BYTES, exceedsContentLength, matchesRoute, toListenError } from '../utils/http.js';
+import { DeployQueue } from '../utils/deploy-queue.js';
+import { deployService, DeployResult } from '../services/deploy.service.js';
+import { DeployConfig } from '../types/index.js';
+
+const DELIVERY_ID_PATTERN = /^[0-9a-f-]{36}$/i;
+const SET_DEPLOY_HINT = 'Run `auto-cicd-cli config set-deploy <command> [args...]` to run a command on push.';
+
+interface DeployJob {
+  config: DeployConfig;
+  repo: string;
+  branch: string;
+  commit: string | null;
+  /** GitHub delivery id, only if it looks like a UUID. */
+  delivery: string | undefined;
+}
 
 interface ServeContext {
   route: string;
   secret: string | undefined;
   deployBranch: string;
+  repo: string;
+  queue: DeployQueue<DeployJob>;
+  isShuttingDown: () => boolean;
 }
 
 export async function serveCommand(options: { port?: string }): Promise<void> {
@@ -30,14 +48,39 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
     const secret = configService.getWebhookSecret();
     const port = Number(options.port) || server.port || (server.protocol === 'https' ? 443 : 80);
     const deployBranch = config.repository?.branch || 'main';
+    const repo = config.repository ? `${config.repository.owner}/${config.repository.name}` : '';
+    const deployConfig = configService.getDeployConfig();
 
     console.log(chalk.bold.magenta('\n🚀 Starting webhook server\n'));
     console.log(chalk.dim(`   route:  ${route}`));
     console.log(chalk.dim(`   port:   ${port}`));
-    console.log(chalk.dim(`   branch: ${deployBranch} (push here runs the deploy script)`));
+    console.log(chalk.dim(`   branch: ${deployBranch} (push here runs the deploy command)`));
+    console.log(chalk.dim(`   deploy: ${deployConfig ? deployConfig.command : 'not configured (run `auto-cicd-cli config set-deploy`)'}`));
     console.log(chalk.dim(`   secret: ${secret ? 'configured' : 'not set (signatures will not be verified)'}\n`));
 
-    const httpServer = createServer(createRequestHandler({ route, secret, deployBranch }));
+    // Shared by every deploy: a second Ctrl+C aborts whatever is running.
+    const abortController = new AbortController();
+    let shuttingDown = false;
+    let runningJob: DeployJob | undefined;
+
+    const queue = new DeployQueue<DeployJob>(
+      async (job) => {
+        runningJob = job;
+        try {
+          await runDeployJob(job, abortController.signal);
+        } finally {
+          runningJob = undefined;
+        }
+      },
+      (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.log(chalk.red(`    deploy crashed: ${msg}`));
+      },
+    );
+
+    const httpServer = createServer(
+      createRequestHandler({ route, secret, deployBranch, repo, queue, isShuttingDown: () => shuttingDown }),
+    );
     await listen(httpServer, port);
 
     // Errors after a successful start: report and shut down, never re-throw from a callback.
@@ -46,6 +89,51 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
       process.exitCode = 1;
       httpServer.close();
     });
+    httpServer.on('close', () => console.log(chalk.dim('Webhook server stopped.')));
+
+    // Graceful shutdown. The process ends by itself once the server is closed and no deploy runs.
+    let signalCount = 0;
+    const onSignal = (sig: NodeJS.Signals): void => {
+      signalCount += 1;
+
+      if (signalCount === 1) {
+        shuttingDown = true;
+        console.log(chalk.yellow(`\n${sig} received: shutting down. No new connections are accepted.`));
+        const dropped = queue.clearPending();
+        if (dropped) {
+          console.log(chalk.yellow(`    dropped the pending deploy (${describeJob(dropped)})`));
+        }
+        queue.close();
+        httpServer.close();
+        httpServer.closeIdleConnections();
+
+        if (queue.isRunning) {
+          const timeout = runningJob ? ` (timeout ${runningJob.config.timeoutSeconds}s)` : '';
+          console.log(chalk.yellow(`    Waiting for the running deploy to finish${timeout}.`));
+          console.log(chalk.yellow('    Press Ctrl+C again to abort it.'));
+          void queue.whenIdle().then(() => console.log(chalk.dim('Deploy finished; exiting.')));
+        }
+        return;
+      }
+
+      console.log(chalk.red(`\n${sig} received again: aborting the running deploy...`));
+      abortController.abort();
+      httpServer.closeAllConnections();
+      // A further Ctrl+C falls back to Node's default (immediate termination).
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+    };
+    // Remove the SIGINT/SIGTERM listeners that exist before ours (exactly those, nothing else).
+    // They come from `when-exit` (loaded via conf → atomically): after its cleanup it re-sends the
+    // same signal to this process (`process.kill(process.pid, signal)`), which our handler would
+    // count as a second Ctrl+C and abort the running deploy immediately. Its cleanup only removes
+    // temp files of in-progress atomic config writes; serve only reads config, so nothing is lost.
+    for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+      const preExisting = process.listeners(sig);
+      for (const listener of preExisting) process.off(sig, listener);
+    }
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
 
     console.log(chalk.bold.green(`Webhook server listening on http://0.0.0.0:${port}${route}`));
     console.log(chalk.dim('Waiting for GitHub events... (Ctrl+C to stop)'));
@@ -117,6 +205,9 @@ function createRequestHandler(ctx: ServeContext) {
     try {
       console.log(chalk.bold.blue(`\n--> ${req.method} ${req.url}`));
 
+      // While shutting down, don't keep connections alive so the server can close quickly.
+      if (ctx.isShuttingDown()) res.setHeader('Connection', 'close');
+
       if (req.method !== 'POST') {
         console.log(chalk.red(`    method ${req.method} not allowed`));
         sendJson(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
@@ -173,10 +264,12 @@ function createRequestHandler(ctx: ServeContext) {
 function handleDelivery(req: IncomingMessage, res: ServerResponse, rawBody: Buffer, ctx: ServeContext): void {
   const eventHeader = req.headers['x-github-event'];
   const eventName = typeof eventHeader === 'string' ? eventHeader : undefined;
-  const delivery = req.headers['x-github-delivery'] ?? '(no delivery id)';
+  const deliveryHeader = req.headers['x-github-delivery'];
+  const delivery =
+    typeof deliveryHeader === 'string' && DELIVERY_ID_PATTERN.test(deliveryHeader) ? deliveryHeader : undefined;
   const signature = req.headers['x-hub-signature-256'] as string | undefined;
 
-  console.log(chalk.dim(`    event: ${eventName ?? '(no event header)'}  delivery: ${delivery}`));
+  console.log(chalk.dim(`    event: ${eventName ?? '(no event header)'}  delivery: ${delivery ?? '(none)'}`));
 
   if (ctx.secret) {
     const valid = verifySignature(rawBody, ctx.secret, signature);
@@ -214,7 +307,9 @@ function handleDelivery(req: IncomingMessage, res: ServerResponse, rawBody: Buff
   if (eventName === 'push' && typeof payload.ref === 'string') {
     const pushedBranch = payload.ref.replace('refs/heads/', '');
     if (isDeployablePush(eventName, payload, ctx.deployBranch)) {
-      console.log(chalk.bold.green(`\n>>> Push to '${ctx.deployBranch}' detected — deploy script hit!`));
+      // Only reached after signature verification (when a secret is set) and JSON parsing.
+      handleDeployablePush(res, payload, delivery, ctx);
+      return;
     } else if (payload.ref === `refs/heads/${ctx.deployBranch}` && payload.deleted === true) {
       console.log(chalk.dim(`    deletion of '${ctx.deployBranch}' ignored`));
     } else {
@@ -223,4 +318,104 @@ function handleDelivery(req: IncomingMessage, res: ServerResponse, rawBody: Buff
   }
 
   sendJson(res, 200, { ok: true });
+}
+
+function rejectShuttingDown(res: ServerResponse, branch: string): void {
+  console.log(chalk.yellow(`    push to '${branch}' not deployed: server is shutting down (redeliver it from GitHub later)`));
+  sendJson(res, 503, { error: 'shutting down' }, { Connection: 'close' });
+}
+
+function handleDeployablePush(
+  res: ServerResponse,
+  payload: Record<string, unknown>,
+  delivery: string | undefined,
+  ctx: ServeContext,
+): void {
+  console.log(chalk.bold.green(`\n>>> Push to '${ctx.deployBranch}' detected`));
+
+  if (ctx.isShuttingDown()) {
+    rejectShuttingDown(res, ctx.deployBranch);
+    return;
+  }
+
+  // Read per push so `config set-deploy` takes effect without restarting serve.
+  const deployConfig = configService.getDeployConfig();
+  if (!deployConfig) {
+    console.log(chalk.dim(`    no deploy command configured. ${SET_DEPLOY_HINT}`));
+    sendJson(res, 200, { ok: true, deploy: 'not-configured' });
+    return;
+  }
+
+  const job: DeployJob = {
+    config: deployConfig,
+    repo: ctx.repo,
+    branch: ctx.deployBranch,
+    commit: extractCommitSha(payload),
+    delivery,
+  };
+
+  // The queue starts jobs asynchronously, so this response is written before the deploy starts.
+  const result = ctx.queue.enqueue(job);
+  if (result === 'closed') {
+    rejectShuttingDown(res, ctx.deployBranch);
+    return;
+  }
+
+  sendJson(res, 200, { ok: true, deploy: result === 'started' ? 'started' : 'queued' });
+
+  if (result === 'queued') {
+    console.log(chalk.dim('    deploy queued (another deploy is running)'));
+  } else if (result === 'replaced-pending') {
+    console.log(chalk.dim('    deploy queued (replaced an older pending deploy)'));
+  }
+}
+
+function describeJob(job: DeployJob): string {
+  const sha = job.commit ? job.commit.slice(0, 7) : 'unknown commit';
+  return `${sha} on '${job.branch}'`;
+}
+
+function formatDuration(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+async function runDeployJob(job: DeployJob, signal: AbortSignal): Promise<void> {
+  const deliveryNote = job.delivery ? ` (delivery ${job.delivery})` : '';
+  console.log(chalk.bold.magenta(`\n>>> Deploy started: ${describeJob(job)}${deliveryNote}`));
+
+  const result = await deployService.runDeploy({
+    config: job.config,
+    repo: job.repo,
+    branch: job.branch,
+    commit: job.commit,
+    signal,
+    onOutput: (stream, line) => {
+      console.log(stream === 'stderr' ? chalk.yellow(`[deploy] ${line}`) : chalk.dim(`[deploy] ${line}`));
+    },
+  });
+
+  logDeployResult(job, result);
+}
+
+function logDeployResult(job: DeployJob, result: DeployResult): void {
+  const signalPart = result.signal ? `, signal ${result.signal}` : '';
+  const details = `exit ${result.exitCode ?? '-'}${signalPart}, ${formatDuration(result.durationMs)}`;
+
+  switch (result.status) {
+    case 'success':
+      console.log(chalk.bold.green(`<<< Deploy succeeded (${details})`));
+      break;
+    case 'failed':
+      logger.error(`Deploy failed (${details})`);
+      break;
+    case 'timeout':
+      logger.error(`Deploy timed out after ${job.config.timeoutSeconds}s (${details})`);
+      break;
+    case 'aborted':
+      console.log(chalk.bold.yellow(`<<< Deploy aborted (${details})`));
+      break;
+    case 'error':
+      logger.error(result.error ?? `Deploy could not be started (${details})`);
+      break;
+  }
 }

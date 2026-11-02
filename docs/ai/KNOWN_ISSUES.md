@@ -8,6 +8,7 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 2. **Invalid stored config silently becomes `{}`.** `getConfig()` swallows schema failures. Any non-optional field added to `cliConfigSchema` effectively resets every existing user.
 3. **`setPort` / `setRoute` on an empty config throw.** They build a default server with `host: ''`, which fails `hostSchema` inside `saveConfig`, so the user sees "Failed to save configuration: invalid schema format." The error doesn't tell them to run `set-ip` first.
 7. **The webhook secret can be dropped on update.** `promptServerConfig()` clears the saved secret when the user declines. `updateWebhook` only sends `secret` when one is provided, and GitHub replaces `config` wholesale, so an update without a secret likely removes the secret on GitHub too.
+8. **`serve`'s shutdown depends on `when-exit`'s behavior.** `serve` removes the SIGINT/SIGTERM listeners that `when-exit` (via `conf` → `atomically`) registers, because it re-sends the signal after cleanup (see ARCHITECTURE → Serve, step 6). **If `conf`, `atomically` or `when-exit` is upgraded, rerun the SIGINT/SIGTERM smoke test.** Check that the first Ctrl+C waits for a running deploy, the second aborts it, SIGTERM waits then exits 0, and an idle `serve` exits on one Ctrl+C.
 
 ## Bugs / inconsistencies
 
@@ -33,7 +34,10 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 - Repo listing fetches one page of 100 (no pagination). Users with more repos must use manual entry. The same applies to `listWebhooks`.
 - `checkAdminPermissions` exists but no command calls it.
 - `serve` is HTTP-only. HTTPS requires a reverse proxy.
-- The "deploy" step is only a `console.log`. No script execution, no queueing, no logging to file.
+- The deploy queue lives in memory. A pending or running deploy is lost when `serve` restarts or crashes, so redeliver the push from GitHub's Recent Deliveries.
+- Deploy output is not persisted. It only goes to `serve`'s stdout, so capture it with your process manager or redirect it.
+- Deploys run as the OS user running `serve`, with that user's full environment and permissions. There is no sandboxing or privilege drop.
+- A third Ctrl+C (after the second one aborted the deploy) falls back to Node's default and terminates `serve` immediately. On POSIX the deploy runs in its own process group, so a deploy that is still shutting down can be left running as an orphan.
 - Secrets are stored as plaintext JSON (only `0600` file mode, which doesn't apply on Windows). No OS keychain.
 - `dev-receiver.ts` isn't bundled by tsup (only `src/index.ts` is an entry), but `tsc` still type-checks it.
 - No CI config, linter, or formatter is set up in the repo.

@@ -32,7 +32,7 @@ auto-cicd-cli/
 │   │   │                        promptRepositorySelection(), promptServerConfig()
 │   │   ├── config.ts          setIp/setPort/setRoute/setBranch/clearSecret commands
 │   │   ├── status.ts          statusCommand: local config + remote webhook check
-│   │   └── serve.ts           serveCommand: node:http receiver, HMAC verify, branch match
+│   │   └── serve.ts           serveCommand: node:http receiver, HMAC verify, branch match, deploy queue, graceful shutdown
 │   ├── services/              Business logic and I/O. Singletons. No prompts.
 │   │   ├── auth.service.ts    Device Flow login, token verify, logout
 │   │   ├── github.service.ts  getOctokit(), list/get repos, admin permission check
@@ -42,6 +42,7 @@ auto-cicd-cli/
 │   ├── config/schema.ts       All Zod schemas (host, route, port, protocol, branch, server, repo, deploy, cliConfig)
 │   ├── types/index.ts         Shared TS interfaces
 │   └── utils/
+│       ├── deploy-queue.ts    DeployQueue<T>: one running + one pending job (newer replaces pending)
 │       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError, DeployError
 │       ├── http.ts            serve helpers: matchesRoute, MAX_BODY_BYTES, exceedsContentLength, toListenError
 │       ├── line-splitter.ts   createLineSplitter: stream chunks → lines (partial carry-over, 64 KB cap)
@@ -113,28 +114,45 @@ auto-cicd-cli
    - if a secret is configured: `verifySignature(rawBody, secret, header)` (`utils/signature.ts`) over the raw bytes, otherwise 401
    - JSON parse fails → 400. Valid JSON that is not an object → 400. The body is never printed for these.
    - `ping` → `200 {"ok":true,"pong":true}`
-   - `push` where `isDeployablePush(...)` (`utils/push.ts`) is true: logs a deploy trigger (**hook point for actually running a deploy**). A deletion of the deploy branch is logged as ignored.
+   - `push` where `isDeployablePush(...)` (`utils/push.ts`) is true. This is only reached after the signature check and JSON parse; nothing is queued from an unverified payload when a secret is set:
+     - shutting down → `503 {"error":"shutting down"}` with `Connection: close` (redeliver from GitHub later)
+     - no deploy config (`configService.getDeployConfig()`, read per push) → `200 {"ok":true,"deploy":"not-configured"}` plus a hint to run `config set-deploy`
+     - otherwise it builds a job `{ config, repo, branch, commit: extractCommitSha(payload), delivery }` and calls `queue.enqueue(job)`, then responds `200 {"ok":true,"deploy":"started"|"queued"}` in the same tick. The queue starts jobs asynchronously, so the response is written before the deploy starts. The handler never waits for the deploy.
+     - `delivery` (the `x-github-delivery` header) is only logged or stored when it matches `/^[0-9a-f-]{36}$/i`.
+   - A deletion of the deploy branch, or a push to another branch, is logged as ignored.
    - responds `200 {"ok":true}`
    - Any unexpected exception in the handler → 500 (only if headers were not sent yet).
 4. `listen()` is awaited. Bind errors go through `toListenError()` (EADDRINUSE → "Port N is already in use", EACCES → permission error) and are reported as `CLIError`. **No process is killed.** Errors after a successful start are logged, set `exitCode = 1`, and close the server.
+5. **Deploy queue** (`utils/deploy-queue.ts`, `DeployQueue<T>`): one running job and at most one pending job. A newer push replaces the pending one (`'replaced-pending'`). The run function is passed in. Errors from it, or from the `onError` reporter, are caught, so they can never become unhandled rejections. `serve` logs:
+   - `>>> Deploy started: <sha7> on '<branch>'`
+   - each output line as `[deploy] …` (stderr in yellow)
+   - a final line with status, exit code, signal and duration (failures in `logger.error` style)
+6. **Shutdown** (`SIGINT`/`SIGTERM`, one shared counter):
+   - **First signal:** stop accepting connections (`server.close()` and `closeIdleConnections()`), drop the pending deploy, `queue.close()`, and let the running deploy finish. It prints that a second Ctrl+C aborts. SIGTERM is bounded by the deploy's own timeout.
+   - **Second signal:** `abortController.abort()` (shared by all jobs), `closeAllConnections()`, then remove the signal listeners. A third Ctrl+C then uses Node's default immediate termination.
+   - **No `process.exit`.** The process ends by itself once the server is closed and the queue is idle. Exit code 0 after a graceful shutdown.
+   - **Existing SIGINT/SIGTERM listeners are removed first.** Right before installing its own handler, `serve` takes a snapshot of the SIGINT/SIGTERM listeners already registered and removes exactly those. They come from `when-exit` (via `conf` → `atomically`), which re-sends the signal to the process after its cleanup. That echo would count as a second Ctrl+C and abort the deploy immediately. Its cleanup only deletes temp files from in-progress atomic config writes, and `serve` only reads config, so nothing is lost.
 - The server listens on all interfaces. It speaks plain HTTP only, so `https` setups need a reverse proxy (nginx/caddy) in front.
 
 ### Deploy execution (`deploy.service.ts`)
 
-`deployService.runDeploy({ config, repo, branch, commit, onOutput })` → `Promise<DeployResult>`. **Not wired into `serve` yet.**
+`deployService.runDeploy({ config, repo, branch, commit, onOutput, signal? })` → `Promise<DeployResult>`. Called by `serve` through `DeployQueue`.
 
 - **Never rejects.** Every outcome resolves to `{ status, exitCode, signal, durationMs, startedAt, finishedAt, error? }`.
-  - `status` is `success` (exit 0), `failed` (non-zero exit or outside signal), `timeout`, or `error`.
+  - `status` is `success` (exit 0), `failed` (non-zero exit or outside signal), `timeout`, `aborted`, or `error`.
+  - **Abort:** `signal?: AbortSignal`. Aborted before start → `aborted` without spawning. Aborted while running → the same stop path as a timeout (SIGTERM to the group, SIGKILL after `ABORT_KILL_GRACE_MS` = 3 s). The first stop reason wins (timeout vs abort). Aborting after the deploy finished does nothing.
   - `error` is set only for `error`: the command couldn't be started, or something unexpected happened. It is a `DeployError` (a `CLIError` with suggestions).
 - **`spawn(command, args, { shell: false, stdio: ['ignore','pipe','pipe'] })`.** Never `exec` or `shell: true`.
 - **`cwd` is checked with `stat` before spawning.** A missing cwd would otherwise show up as `spawn <cmd> ENOENT`, which looks the same as "command not found".
 - **Environment:** `{ ...process.env, AUTO_CICD_REPO, AUTO_CICD_BRANCH, AUTO_CICD_COMMIT }`. `AUTO_CICD_COMMIT` is set only when `commit` is not null, and an inherited value is removed. The env is never logged. Errors never include args or env.
 - **Output:** stdout/stderr are decoded as UTF-8 and split into lines by `utils/line-splitter.ts`. Partial lines carry over between chunks, and lines are capped at 64 KB. Each line goes to `onOutput(stream, line)`. A throwing callback is ignored.
-- **Timeout:** after `timeoutSeconds`, SIGTERM, then SIGKILL after 10 s. Both durations can be overridden internally via `timeoutMs`/`killGraceMs` (tests only; no CLI flag or config field).
+- **Timeout:** after `timeoutSeconds`, SIGTERM, then SIGKILL after 10 s. Both durations can be overridden internally via `timeoutMs`/`killGraceMs` (tests only; no CLI flag or config field). `killGraceMs` overrides the grace period for both timeout and abort.
   - **POSIX:** the child is spawned `detached`, so it leads its own process group, and signals go to the whole group (`process.kill(-pid)`). Grandchildren such as `npm run` → `sh` → `node` are stopped too. When a timed-out deploy finishes, the group gets a final SIGKILL.
   - **Windows:** `child.kill()` on the direct child only.
 - **Background processes on success are left running.** The service resolves on `close`. If `exit` fired but the pipes are still held open (for example a backgrounded server), it waits 5 s, destroys the pipes and resolves.
-- **⚠ Ctrl+C on `serve` no longer reaches a running deploy automatically.** It runs in its own process group on POSIX. Shutdown handling (stopping or awaiting running deploys when `serve` exits) comes in Phase 5.
+- **Ctrl+C does not reach a running deploy directly.** It runs in its own process group on POSIX. `serve`'s SIGINT/SIGTERM handler is what stops it (see Serve, step 6).
+  - **systemd:** stops the whole service cgroup, detached deploys included.
+  - **pm2:** force-kills only `serve` after its `kill_timeout`, so a running deploy can be orphaned.
 
 ## Configuration storage (`config.service.ts`)
 

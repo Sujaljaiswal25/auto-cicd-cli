@@ -150,7 +150,7 @@ auto-cicd-cli webhook create
 
 ### `auto-cicd-cli serve`
 
-Start the webhook receiver server on your VPS. Listens for incoming GitHub events, verifies signatures (if a secret is configured), and detects pushes to your deploy branch.
+Start the webhook receiver server on your VPS. Listens for incoming GitHub events, verifies signatures (if a secret is configured), detects pushes to your deploy branch, and runs your deploy command (see [`config set-deploy`](#deploy-command)).
 
 ```bash
 # Use the saved port from config
@@ -167,17 +167,23 @@ Output:
 
    route:  /github-webhook
    port:   3000
-   branch: main (push here runs the deploy script)
+   branch: main (push here runs the deploy command)
+   deploy: ./deploy.sh
    secret: configured
 
 Webhook server listening on http://0.0.0.0:3000/github-webhook
 Waiting for GitHub events... (Ctrl+C to stop)
 
 --> POST /github-webhook
-    event: push  delivery: abc-123
+    event: push  delivery: 72d3162e-cc78-11e3-81ab-4c9367dc0958
     signature: valid
 
->>> Push to 'main' detected — deploy script hit!
+>>> Push to 'main' detected
+
+>>> Deploy started: 4f2a9c1 on 'main' (delivery 72d3162e-cc78-11e3-81ab-4c9367dc0958)
+[deploy] Pulling latest changes...
+[deploy] Restarting app...
+<<< Deploy succeeded (exit 0, 8.4s)
 ```
 
 ---
@@ -304,8 +310,19 @@ The `serve` command starts an HTTP server on your VPS that:
 - **Verifies** payload signatures using HMAC-SHA256 (when a webhook secret is configured)
 - **Requires JSON**: the webhook content type must be `application/json`. Other bodies get `400`.
 - **Answers** GitHub's `ping` event with `200 {"ok":true,"pong":true}`
-- **Detects** push events to your deploy branch and logs a deploy trigger (branch deletions are ignored)
+- **Detects** push events to your deploy branch (branch deletions are ignored)
+- **Runs your deploy command** (from `config set-deploy`) after the signature check and JSON parsing:
+  - It responds to GitHub right away with `200 {"ok":true,"deploy":"started"}` (or `"queued"`), then runs the deploy in the background.
+  - **One deploy at a time.** A push that arrives during a deploy is queued, and a newer push replaces an older queued one, so only the latest commit is deployed next.
+  - The deploy gets `AUTO_CICD_REPO`, `AUTO_CICD_BRANCH` and `AUTO_CICD_COMMIT` as environment variables. Its output is printed with a `[deploy]` prefix, followed by a final status line (exit code and duration).
+  - If no deploy command is configured, the push is logged with a hint, and GitHub still gets `200`.
 - **Never kills other processes**: if the port is already in use, it exits with an error. Pick another port with `--port`, or stop the process using it.
+
+### Stopping the server
+
+- **First Ctrl+C (or SIGTERM):** stops accepting new connections and drops a queued deploy. It **waits for the running deploy to finish**; SIGTERM waits at most until the deploy's own timeout.
+- **Second Ctrl+C (or SIGTERM):** aborts the running deploy. It gets SIGTERM, then SIGKILL after 3 s, and `serve` exits.
+- A deployable push that arrives while shutting down gets `503`. Deliveries missed during a shutdown or restart can be resent from GitHub: repository **Settings → Webhooks → Recent Deliveries → Redeliver**.
 
 ### Running on a VPS
 
@@ -334,6 +351,14 @@ pm2 start "auto-cicd-cli serve -p 3000" --name webhook-server
 # With nohup
 nohup auto-cicd-cli serve -p 3000 > webhook.log 2>&1 &
 ```
+
+**Give `serve` enough time to stop.** On shutdown, `serve` waits for a running deploy, up to its timeout (default 600 s). Most process managers force-kill much sooner. The settings below are suggestions; **check them against your process manager's documentation and test them on your VPS:**
+
+- **systemd:** set `TimeoutStopSec=` in the unit's `[Service]` section to at least your deploy timeout plus some margin (e.g. `TimeoutStopSec=660`). The default is usually 90 s. With the default `KillMode=control-group`, systemd also stops the deploy's processes when the time runs out.
+- **pm2:** set `kill_timeout` in milliseconds (e.g. `pm2 start "auto-cicd-cli serve -p 3000" --name webhook-server --kill-timeout 660000`). The default is about 1.6 s. pm2 only kills `serve` itself, so a deploy still running at that point can be left behind.
+- **Docker:** stop with a longer grace period, e.g. `docker stop -t 660 <container>` (or `stop_grace_period: 660s` in Compose). The default is 10 s.
+
+Deploy output only goes to `serve`'s stdout. Use your process manager's logs (or the `nohup` redirect above) to keep it.
 
 ---
 
@@ -514,9 +539,13 @@ src/
 ├── types/
 │   └── index.ts              # TypeScript interfaces
 └── utils/
-    ├── errors.ts             # Custom error classes (CLIError, GitHubAuthError, etc.)
+    ├── deploy-queue.ts       # One running + one pending deploy (newer push replaces pending)
+    ├── errors.ts             # Custom error classes (CLIError, GitHubAuthError, DeployError, etc.)
     ├── http.ts               # serve helpers: route matching, body limit, listen errors
+    ├── line-splitter.ts      # Splits streamed deploy output into lines
     ├── logger.ts             # Chalk-styled logging + secret masking
+    ├── push.ts               # Push event checks (deploy branch match, commit SHA)
+    ├── signature.ts          # Webhook HMAC-SHA256 signature verification
     ├── url.ts                # URL building, route normalization, host validation
     └── validation.ts         # Input validation helpers
 ```

@@ -7,12 +7,14 @@ import { createLineSplitter } from '../utils/line-splitter.js';
 
 /** Time between SIGTERM and SIGKILL after a deploy times out. */
 export const DEFAULT_KILL_GRACE_MS = 10_000;
+/** Time between SIGTERM and SIGKILL after a deploy is aborted (e.g. second Ctrl+C on `serve`). */
+export const ABORT_KILL_GRACE_MS = 3_000;
 /** How long to wait for output pipes to close after the process exited. */
 export const CLOSE_GRACE_MS = 5_000;
 
 const IS_WINDOWS = process.platform === 'win32';
 
-export type DeployStatus = 'success' | 'failed' | 'timeout' | 'error';
+export type DeployStatus = 'success' | 'failed' | 'timeout' | 'aborted' | 'error';
 export type DeployStream = 'stdout' | 'stderr';
 
 export interface DeployResult {
@@ -36,8 +38,10 @@ export interface RunDeployOptions {
   onOutput?: (stream: DeployStream, line: string) => void;
   /** Internal override of `config.timeoutSeconds` (tests). */
   timeoutMs?: number;
-  /** Internal override of the SIGTERM → SIGKILL grace period (tests). */
+  /** Internal override of the SIGTERM → SIGKILL grace period for both timeout and abort (tests). */
   killGraceMs?: number;
+  /** Abort the deploy: same SIGTERM → SIGKILL process-group path as a timeout; status 'aborted'. */
+  signal?: AbortSignal;
 }
 
 type Finish = (status: DeployStatus, exitCode: number | null, signal: string | null, error?: DeployError) => DeployResult;
@@ -61,10 +65,12 @@ export class DeployService {
     });
 
     try {
+      if (opts.signal?.aborted) return finish('aborted', null, null);
       if (opts.config.cwd) {
         const cwdError = await this.checkCwd(opts.config.cwd);
         if (cwdError) return finish('error', null, null, cwdError);
       }
+      if (opts.signal?.aborted) return finish('aborted', null, null);
       return await this.spawnAndWait(opts, this.buildEnv(opts), finish);
     } catch (err: unknown) {
       // Never include err.message: it may echo args. The code/name is enough to diagnose.
@@ -121,11 +127,11 @@ export class DeployService {
   private spawnAndWait(opts: RunDeployOptions, env: NodeJS.ProcessEnv, finish: Finish): Promise<DeployResult> {
     const { config } = opts;
     const timeoutMs = opts.timeoutMs ?? config.timeoutSeconds * 1000;
-    const killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
 
     return new Promise<DeployResult>((resolve) => {
       let settled = false;
-      let timedOut = false;
+      // First stop reason wins: an abort after a timeout stays 'timeout' and vice versa.
+      let stopReason: 'timeout' | 'aborted' | null = null;
       let exitCode: number | null = null;
       let signal: string | null = null;
       let termTimer: NodeJS.Timeout | undefined;
@@ -159,17 +165,30 @@ export class DeployService {
         }
       };
 
+      // Shared stop path for timeout and abort: SIGTERM to the group, SIGKILL after a grace period.
+      const stop = (reason: 'timeout' | 'aborted'): void => {
+        if (settled || stopReason) return;
+        stopReason = reason;
+        clearTimeout(termTimer);
+        sendSignal('SIGTERM');
+        const grace = opts.killGraceMs ?? (reason === 'aborted' ? ABORT_KILL_GRACE_MS : DEFAULT_KILL_GRACE_MS);
+        killTimer = setTimeout(() => sendSignal('SIGKILL'), grace);
+      };
+
+      const onAbort = (): void => stop('aborted');
+
       const settle = (result: DeployResult): void => {
         if (settled) return;
         settled = true;
         clearTimers();
-        // After a timeout, make sure nothing from the group survives.
-        if (timedOut) sendSignal('SIGKILL');
+        opts.signal?.removeEventListener('abort', onAbort);
+        // After a timeout or abort, make sure nothing from the group survives.
+        if (stopReason) sendSignal('SIGKILL');
         resolve(result);
       };
 
       const outcome = (): DeployResult =>
-        finish(timedOut ? 'timeout' : exitCode === 0 ? 'success' : 'failed', exitCode, signal);
+        finish(stopReason ?? (exitCode === 0 ? 'success' : 'failed'), exitCode, signal);
 
       const emit = (stream: DeployStream) => (line: string): void => {
         if (!opts.onOutput) return;
@@ -233,11 +252,12 @@ export class DeployService {
         settle(outcome());
       });
 
-      termTimer = setTimeout(() => {
-        timedOut = true;
-        sendSignal('SIGTERM');
-        killTimer = setTimeout(() => sendSignal('SIGKILL'), killGraceMs);
-      }, timeoutMs);
+      termTimer = setTimeout(() => stop('timeout'), timeoutMs);
+
+      if (opts.signal) {
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+        if (opts.signal.aborted) stop('aborted');
+      }
     });
   }
 }
