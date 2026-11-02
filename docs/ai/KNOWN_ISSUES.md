@@ -4,7 +4,8 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 
 ## Gotchas that will bite you
 
-1. **Tests wipe real user config.** `tests/config.service.test.ts` calls `new ConfigService().clearAll()` against the real `gh-webhook-cli-config` / `gh-webhook-cli-secrets` stores. Running `npm test` logs the developer out and erases their saved repo and server settings. Fix idea: let `ConfigService` accept a `cwd` or `projectName` option and pass a temp dir in tests.
+Numbers are stable IDs. Fixed items are removed, not renumbered.
+
 2. **Invalid stored config silently becomes `{}`.** `getConfig()` swallows schema failures. Any non-optional field added to `cliConfigSchema` effectively resets every existing user.
 3. **`setPort` / `setRoute` on an empty config throw.** They build a default server with `host: ''`, which fails `hostSchema` inside `saveConfig`, so the user sees "Failed to save configuration: invalid schema format." The error doesn't tell them to run `set-ip` first.
 7. **The webhook secret can be dropped on update.** `promptServerConfig()` clears the saved secret when the user declines. `updateWebhook` only sends `secret` when one is provided, and GitHub replaces `config` wholesale, so an update without a secret likely removes the secret on GitHub too.
@@ -12,8 +13,6 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 
 ## Bugs / inconsistencies
 
-- `src/index.ts` hardcodes `.version('1.0.0')`, while `package.json` is `1.0.2`. `--version` is wrong.
-- `package.json` lists **itself** (`"auto-cicd-cli": "^1.0.0"`) as a dependency. It should be removed.
 - `DEFAULT_CLIENT_ID` in `auth.service.ts` is GitHub CLI's public OAuth client ID (the comment says so), not a project-owned app.
 - Setup wizard step numbers skip `2` when the user is already logged in (1 → 3 → 4 …).
 - `setup.ts` dynamically imports `select` from `@inquirer/prompts` even though it's a static dependency elsewhere.
@@ -24,7 +23,6 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 ## Duplication (refactor candidates)
 
 - The webhook create / duplicate-detect / keep-update-recreate flow is copy-pasted between `commands/setup.ts` and `commands/webhook.ts`. Only the summary printing differs.
-- `verifySignature` is duplicated in `serve.ts` and `dev-receiver.ts`.
 - `['push', 'pull_request']` is hardcoded in setup.ts, webhook.ts (×2 each), and as the default in webhook.service.ts (×2). There's no config for events.
 - The default `ServerConfig` literal is repeated three times in `config.service.ts`.
 - Octokit → `WebhookDetails` / `Repository` mapping is repeated across service methods.
@@ -37,6 +35,10 @@ These are observed in the code as of v1.0.2. Don't "fix" them silently as part o
 - The deploy queue lives in memory. A pending or running deploy is lost when `serve` restarts or crashes, so redeliver the push from GitHub's Recent Deliveries.
 - Deploy output is not persisted. It only goes to `serve`'s stdout, so capture it with your process manager or redirect it.
 - Deploys run as the OS user running `serve`, with that user's full environment and permissions. There is no sandboxing or privilege drop.
+- **Without a webhook secret, anyone who can reach the port can trigger a deploy.** `serve` accepts unsigned requests and queues a deploy for any well-formed push to the deploy branch. It does not warn about this today. Fix idea: warn at startup when a deploy command is configured but no secret is set.
+- No deploy history or status endpoint. The only record of a deploy's result is the final status line on stdout.
+- `AUTO_CICD_COMMIT` is unset when `after` in the payload isn't a 40-char lowercase hex SHA (or is all zeros). Scripts using `set -u` must write `${AUTO_CICD_COMMIT:-}`.
+- `serve` prints every parsed payload to stdout (`JSON.stringify(payload)`). Payloads aren't secret, but they include repo, committer and commit details, so be careful where those logs end up.
 - A third Ctrl+C (after the second one aborted the deploy) falls back to Node's default and terminates `serve` immediately. On POSIX the deploy runs in its own process group, so a deploy that is still shutting down can be left running as an orphan.
 - Secrets are stored as plaintext JSON (only `0600` file mode, which doesn't apply on Windows). No OS keychain.
 - `dev-receiver.ts` isn't bundled by tsup (only `src/index.ts` is an entry), but `tsc` still type-checks it.

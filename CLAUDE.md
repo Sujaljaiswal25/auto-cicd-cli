@@ -28,13 +28,13 @@ Run from this directory (`auto-cicd-cli/`):
 npm install
 npm run dev -- <command> [args]   # run CLI from source via tsx, e.g. npm run dev -- status
 npm run type-check                # tsc --noEmit (strict; covers src/ only, NOT tests/)
-npm test                          # vitest run  ⚠ wipes your real local CLI config, see below
+npm test                          # vitest run (safe: uses isolated temp config stores, see below)
 npm run build                     # tsup -> dist/index.js (ESM, node20, shebang banner)
 npm run server                    # same as: npm run dev -- serve
 npm run receiver                  # standalone debug receiver (src/dev-receiver.ts) on RECEIVER_PORT||4000
 ```
 
-**Definition of done for any change:** `npm run type-check` passes, `npm test` passes, and new logic in `utils/` or `services/` has tests.
+**Definition of done for any change:** `npm run type-check` passes, `npm test` passes, and new logic in `utils/` or `services/` has tests. `npm test` is safe to run at any time: tests use isolated temp stores and don't touch your real login or config.
 
 ## Critical rules
 
@@ -49,12 +49,14 @@ npm run receiver                  # standalone debug receiver (src/dev-receiver.
 - **Register every new command in `src/index.ts`** and document it in `README.md` under "Commands Reference".
 - **Config schema changes:** update all three together: `src/types/index.ts` (interface), `src/config/schema.ts` (Zod), and the merge logic in `ConfigService.saveConfig()` if you add a new top-level section. New fields should be `.optional()` so existing users' config still parses. `ConfigService.getConfig()` returns `{}` when stored data fails the schema, so a breaking schema change silently resets users' config.
 
-## ⚠ Testing gotcha
+## Testing and config stores
 
-`tests/config.service.test.ts` creates a real `ConfigService` and calls `clearAll()`. That **deletes the developer's real stored GitHub token and config** (it uses the same `conf` project names as the real CLI). After running tests you may need `npm run dev -- login` again. Don't write new tests that touch real stores. Mock `configService` instead, or fix the isolation first (see KNOWN_ISSUES.md).
+`tests/config.service.test.ts` uses `new ConfigService({ cwd: tmpDir })` with a fresh `fs.mkdtempSync` dir per test and deletes it afterwards, so `npm test` never touches the developer's real token or config. Keep it that way:
+- Never call `new ConfigService()` without `cwd` in tests, and never use the exported `configService` singleton against real stores. It uses the same `conf` project names as the real CLI.
+- For tests of other code that reads config, mock `configService` methods with `vi.spyOn`.
 
 ## Git
 
-- Default branch: `main`. Do feature work on a feature branch (the current one is `sujal-feature`).
+- Default branch: `main`. Do feature work on a feature branch (the current one is `sujal-working`).
 - Commit style seen in history: `feat: ...`, `chor: ...` (sic), `update: ...`. Use conventional commits: `feat:`, `fix:`, `chore:`, `docs:`, `test:`.
 - `package.json` `files` whitelists only `dist`, `README.md`, and `LICENSE` for npm, so `docs/` and this file never ship.

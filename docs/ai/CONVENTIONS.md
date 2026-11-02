@@ -77,6 +77,6 @@ Follow the existing patterns below so new code looks like the rest of the codeba
 - Framework: vitest (`describe/it/expect/vi`). Tests live in `tests/*.test.ts` and import from `../src/...js`.
 - Pure utils and schemas: plain input→output assertions (see `url.test.ts`, `validation.test.ts`).
 - Services that hit GitHub: mock with `vi.spyOn(githubService, 'getOctokit').mockReturnValue({ rest: { repos: { ... vi.fn() } } } as unknown as ReturnType<typeof githubService.getOctokit>)` (see `webhook.service.test.ts`).
-- **Don't instantiate a real `ConfigService` in new tests.** It writes to the developer's real config. Mock `configService` methods with `vi.spyOn`, or `vi.mock('conf', ...)`.
+- **Config stores in tests are isolated.** To test `ConfigService` itself, use `new ConfigService({ cwd: tmpDir })` with a fresh `fs.mkdtempSync` dir, and remove it in `afterEach` (see `config.service.test.ts`). Never construct it without `cwd`, and never use the `configService` singleton for real reads or writes in tests: both would hit the developer's real config. For other code, mock `configService` methods with `vi.spyOn`. Because of this, `npm test` is safe to run.
 - `tests/` is excluded from `tsconfig.json`, so `npm run type-check` won't catch type errors in tests. Vitest (esbuild) strips types without checking them.
 - Commands are not unit-tested today. If you add testable logic, put it in a util or service and test it there.

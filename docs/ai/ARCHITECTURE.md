@@ -23,14 +23,14 @@ Runtime: Node ≥ 20, `"type": "module"`.
 auto-cicd-cli/
 ├── src/
 │   ├── index.ts               Commander program: registers every command + global error handlers
-│   ├── dev-receiver.ts        Standalone debug webhook receiver (not bundled, not part of the CLI)
+│   ├── dev-receiver.ts        Standalone debug webhook receiver (not bundled, not part of the CLI; uses utils/signature.ts)
 │   ├── commands/              One file per command. UI layer: prompts, spinners, printing
 │   │   ├── login.ts           loginCommand
 │   │   ├── logout.ts          logoutCommand
 │   │   ├── setup.ts           setupCommand: full wizard (auth → repo → server → webhook)
 │   │   ├── webhook.ts         webhookCreateCommand + shared prompts:
 │   │   │                        promptRepositorySelection(), promptServerConfig()
-│   │   ├── config.ts          setIp/setPort/setRoute/setBranch/clearSecret commands
+│   │   ├── config.ts          setIp/setPort/setRoute/setBranch/clearSecret/setDeploy/clearDeploy commands
 │   │   ├── status.ts          statusCommand: local config + remote webhook check
 │   │   └── serve.ts           serveCommand: node:http receiver, HMAC verify, branch match, deploy queue, graceful shutdown
 │   ├── services/              Business logic and I/O. Singletons. No prompts.
@@ -47,6 +47,8 @@ auto-cicd-cli/
 │       ├── http.ts            serve helpers: matchesRoute, MAX_BODY_BYTES, exceedsContentLength, toListenError
 │       ├── line-splitter.ts   createLineSplitter: stream chunks → lines (partial carry-over, 64 KB cap)
 │       ├── logger.ts          logger.{info,success,warn,error,step,header,kv,list}, maskSecret()
+│       ├── push.ts            isDeployablePush (branch match, not a deletion), extractCommitSha (40-hex, non-zero, else null)
+│       ├── signature.ts       verifySignature: HMAC-SHA256 over raw bytes, timing-safe compare (serve + dev-receiver)
 │       ├── url.ts             normalizeRoute, validateHost, buildWebhookUrl, isSecureUrl
 │       └── validation.ts      inquirer validators + parseRepositoryString
 ├── tests/                     vitest specs (excluded from tsconfig)
@@ -83,7 +85,10 @@ auto-cicd-cli
     ├── set-port <port|none>
     ├── set-route <route>
     ├── set-branch <branch>   requires repository already configured
-    └── clear-secret
+    ├── clear-secret
+    ├── set-deploy <command> [args...] [--cwd <dir>] [--timeout <seconds>]
+    │                         replaces the whole deploy section (options before `--`)
+    └── clear-deploy
 ```
 
 ## Key flows

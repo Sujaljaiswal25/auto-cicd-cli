@@ -1,6 +1,7 @@
 import chalk from 'chalk';
 import ora from 'ora';
 import { authService } from '../services/auth.service.js';
+import { configService } from '../services/config.service.js';
 import { webhookService } from '../services/webhook.service.js';
 import { buildWebhookUrl, isSecureUrl } from '../utils/url.js';
 import { promptRepositorySelection, promptServerConfig } from './webhook.js';
@@ -57,6 +58,7 @@ export async function setupCommand(): Promise<void> {
 
       if (action === 'keep') {
         logger.success('Kept existing webhook without modifications.');
+        printDeployHint();
         return;
       }
 
@@ -114,4 +116,20 @@ function displaySetupSummary(repo: { owner: string; name: string }, webhookUrl: 
     console.log(`  - ${event}`);
   }
   console.log();
+  printDeployHint();
+}
+
+/** Informational only: never prompts, never fails setup. */
+function printDeployHint(): void {
+  try {
+    if (configService.getDeployConfig()) return;
+  } catch {
+    return;
+  }
+  console.log(
+    chalk.dim(
+      'Tip: no deploy command is configured, so `serve` will only log pushes. On the machine that runs `serve`, run:\n' +
+        '  auto-cicd-cli config set-deploy --cwd /srv/app -- ./deploy.sh\n',
+    ),
+  );
 }
