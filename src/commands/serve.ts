@@ -1,18 +1,11 @@
 import { createServer } from 'node:http';
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import chalk from 'chalk';
 import killPort from 'kill-port';
 import { configService } from '../services/config.service.js';
 import { normalizeRoute } from '../utils/url.js';
 import { CLIError } from '../utils/errors.js';
-
-function verifySignature(payload: string, signature: string | undefined, secret: string): boolean {
-  if (!signature || !signature.startsWith('sha256=')) return false;
-  const expected = 'sha256=' + createHmac('sha256', secret).update(payload).digest('hex');
-  const a = Buffer.from(signature);
-  const b = Buffer.from(expected);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
+import { verifySignature } from '../utils/signature.js';
+import { isDeployablePush } from '../utils/push.js';
 
 export async function serveCommand(options: { port?: string }): Promise<void> {
   const config = configService.getConfig();
@@ -37,7 +30,8 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
-      const body = Buffer.concat(chunks).toString('utf8');
+      const rawBody = Buffer.concat(chunks);
+      const body = rawBody.toString('utf8');
 
       console.log(chalk.bold.blue(`\n--> ${req.method} ${req.url}`));
 
@@ -55,7 +49,7 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
       console.log(chalk.dim(`    event: ${event}  delivery: ${delivery}`));
 
       if (secret) {
-        const valid = verifySignature(body, signature, secret);
+        const valid = verifySignature(rawBody, secret, signature);
         console.log(valid ? chalk.green('    signature: valid') : chalk.red('    signature: INVALID'));
         if (!valid) {
           res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -72,10 +66,13 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
         console.log(body);
       }
 
+      const eventName = typeof req.headers['x-github-event'] === 'string' ? req.headers['x-github-event'] : undefined;
       if (event === 'push' && payload && typeof payload.ref === 'string') {
         const pushedBranch = payload.ref.replace('refs/heads/', '');
-        if (pushedBranch === deployBranch) {
+        if (isDeployablePush(eventName, payload, deployBranch)) {
           console.log(chalk.bold.green(`\n>>> Push to '${deployBranch}' detected — deploy script hit!`));
+        } else if (payload.ref === `refs/heads/${deployBranch}` && payload.deleted === true) {
+          console.log(chalk.dim(`    deletion of '${deployBranch}' ignored`));
         } else {
           console.log(chalk.dim(`    push to '${pushedBranch}' ignored (watching '${deployBranch}')`));
         }
