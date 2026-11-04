@@ -1,7 +1,7 @@
 <p align="center">
   <h1 align="center">🚀 auto-cicd-cli</h1>
   <p align="center">
-    <strong>Automate GitHub authentication, webhook setup, and CI/CD pipeline management from your terminal.</strong>
+    <strong>Automate  GitHub authentication, webhook setup, and CI/CD pipeline management from your terminal.</strong>
   </p>
   <p align="center">
     <a href="https://www.npmjs.com/package/auto-cicd-cli"><img src="https://img.shields.io/npm/v/auto-cicd-cli?style=flat-square&color=cb3837" alt="npm version"></a>
