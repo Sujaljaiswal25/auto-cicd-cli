@@ -42,12 +42,14 @@ auto-cicd-cli/
 │   ├── config/schema.ts       All Zod schemas (host, route, port, protocol, branch, server, repo, deploy, cliConfig)
 │   ├── types/index.ts         Shared TS interfaces
 │   └── utils/
+│       ├── deploy-auth.ts     isSecretSet (the one secret truthiness check), decideDeployAuth (secret / --allow-unsigned policy)
 │       ├── deploy-queue.ts    DeployQueue<T>: one running + one pending job (newer replaces pending)
 │       ├── errors.ts          CLIError + GitHubAuthError, WebhookError, ValidationError, ConfigError, DeployError
 │       ├── http.ts            serve helpers: matchesRoute, MAX_BODY_BYTES, exceedsContentLength, toListenError
 │       ├── line-splitter.ts   createLineSplitter: stream chunks → lines (partial carry-over, 64 KB cap)
 │       ├── logger.ts          logger.{info,success,warn,error,step,header,kv,list}, maskSecret()
 │       ├── push.ts            isDeployablePush (branch match, not a deletion), extractCommitSha (40-hex, non-zero, else null)
+│       ├── sanitize.ts        sanitizeForLog: strip ANSI/CSI (incl. U+009B)/OSC + control/format chars, one line, max 200 chars
 │       ├── signature.ts       verifySignature: HMAC-SHA256 over raw bytes, timing-safe compare (serve + dev-receiver)
 │       ├── url.ts             normalizeRoute, validateHost, buildWebhookUrl, isSecureUrl
 │       └── validation.ts      inquirer validators + parseRepositoryString
@@ -77,7 +79,7 @@ auto-cicd-cli
 ├── logout                    authService.logout()
 ├── setup                     wizard (see flow below)
 ├── status                    prints config, checks remote webhook
-├── serve [-p, --port <n>]    starts receiver
+├── serve [-p, --port <n>] [--allow-unsigned]    starts receiver
 ├── webhook
 │   └── create                same flow as setup, slightly different output
 └── config
@@ -112,7 +114,13 @@ auto-cicd-cli
 ### Serve (`serve.ts`)
 1. Reads `config.server` (a `CLIError` if no host) and `config.repository.branch` (default `'main'`). Uses the standard command pattern: catches errors, `logger.error(err)`, `process.exitCode = 1`. No throw, no `process.exit`.
 2. Port precedence: `--port` → `server.port` → 443/80 based on protocol.
-3. `node:http` server. Checks run in this order for each request:
+   - **Secret policy** (`decideDeployAuth` in `utils/deploy-auth.ts`, inputs `deployConfigured`, `hasSecret = isSecretSet(secret)`, `allowUnsigned`), checked before the banner and before listening:
+     - `verified` (a secret is saved): normal operation.
+     - `secret-required` (deploy command, no secret, no `--allow-unsigned`): throws a `CLIError` with suggestions (set a secret via `setup`/`webhook create`, or pass `--allow-unsigned`). The port is never opened, exit code 1.
+     - `unsigned-allowed` (deploy command, no secret, `--allow-unsigned`): starts with a bold yellow warning.
+     - `unverified-no-deploy` (no secret, no deploy command): starts with a dim "requests are not verified" line.
+   - `isSecretSet` is plain truthiness (no trim). It is the same check that turns signature verification on, so the policy and verification can't disagree (a whitespace-only secret is "set" and is used for HMAC as is).
+3. `node:http` server. Request-derived values (method, URL, `x-github-event`, delivery fallback, pushed branch name, request/internal error messages) are passed through `sanitizeForLog` (`utils/sanitize.ts`) before printing. The payload dump is `JSON.stringify`, which already escapes control characters. Checks run in this order for each request:
    - method is not `POST` → 405 with `Allow: POST`
    - `matchesRoute(req.url, route)` (`utils/http.ts`) is false → 404. It compares the pathname only, ignores the query, and allows one trailing slash.
    - body is larger than `MAX_BODY_BYTES` (5 MB) → 413, checked against `Content-Length` and while streaming. The request is destroyed after the response is flushed.
@@ -122,6 +130,7 @@ auto-cicd-cli
    - `push` where `isDeployablePush(...)` (`utils/push.ts`) is true. This is only reached after the signature check and JSON parse; nothing is queued from an unverified payload when a secret is set:
      - shutting down → `503 {"error":"shutting down"}` with `Connection: close` (redeliver from GitHub later)
      - no deploy config (`configService.getDeployConfig()`, read per push) → `200 {"ok":true,"deploy":"not-configured"}` plus a hint to run `config set-deploy`
+     - deploy config present but `decideDeployAuth(...)` is `secret-required` (a deploy command was added after startup, no secret, no `--allow-unsigned`) → `503 {"error":"webhook secret required"}`, nothing is queued. The first refusal per process logs a full `logger.error` line; later ones log a short dim line. The secret is read once at startup, so saving one needs a restart.
      - otherwise it builds a job `{ config, repo, branch, commit: extractCommitSha(payload), delivery }` and calls `queue.enqueue(job)`, then responds `200 {"ok":true,"deploy":"started"|"queued"}` in the same tick. The queue starts jobs asynchronously, so the response is written before the deploy starts. The handler never waits for the deploy.
      - `delivery` (the `x-github-delivery` header) is only logged or stored when it matches `/^[0-9a-f-]{36}$/i`.
    - A deletion of the deploy branch, or a push to another branch, is logged as ignored.
@@ -133,7 +142,7 @@ auto-cicd-cli
    - each output line as `[deploy] …` (stderr in yellow)
    - a final line with status, exit code, signal and duration (failures in `logger.error` style)
 6. **Shutdown** (`SIGINT`/`SIGTERM`, one shared counter):
-   - **First signal:** stop accepting connections (`server.close()` and `closeIdleConnections()`), drop the pending deploy, `queue.close()`, and let the running deploy finish. It prints that a second Ctrl+C aborts. SIGTERM is bounded by the deploy's own timeout.
+   - **First signal:** stop accepting connections (`server.close()` and `closeIdleConnections()`), drop the pending deploy, `queue.close()`, and let the running deploy finish. For SIGINT only, it prints that a second Ctrl+C aborts. SIGTERM is bounded by the deploy's own timeout.
    - **Second signal:** `abortController.abort()` (shared by all jobs), `closeAllConnections()`, then remove the signal listeners. A third Ctrl+C then uses Node's default immediate termination.
    - **No `process.exit`.** The process ends by itself once the server is closed and the queue is idle. Exit code 0 after a graceful shutdown.
    - **Existing SIGINT/SIGTERM listeners are removed first.** Right before installing its own handler, `serve` takes a snapshot of the SIGINT/SIGTERM listeners already registered and removes exactly those. They come from `when-exit` (via `conf` → `atomically`), which re-sends the signal to the process after its cleanup. That echo would count as a second Ctrl+C and abort the deploy immediately. Its cleanup only deletes temp files from in-progress atomic config writes, and `serve` only reads config, so nothing is lost.

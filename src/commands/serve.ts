@@ -8,11 +8,21 @@ import { verifySignature } from '../utils/signature.js';
 import { extractCommitSha, isDeployablePush } from '../utils/push.js';
 import { MAX_BODY_BYTES, exceedsContentLength, matchesRoute, toListenError } from '../utils/http.js';
 import { DeployQueue } from '../utils/deploy-queue.js';
+import { decideDeployAuth, isSecretSet } from '../utils/deploy-auth.js';
+import { sanitizeForLog } from '../utils/sanitize.js';
 import { deployService, DeployResult } from '../services/deploy.service.js';
 import { DeployConfig } from '../types/index.js';
 
 const DELIVERY_ID_PATTERN = /^[0-9a-f-]{36}$/i;
 const SET_DEPLOY_HINT = 'Run `auto-cicd-cli config set-deploy <command> [args...]` to run a command on push.';
+const SET_SECRET_SUGGESTION = 'Run `auto-cicd-cli setup` (or `auto-cicd-cli webhook create`) to set a webhook secret.';
+const ALLOW_UNSIGNED_SUGGESTION =
+  'Or pass `--allow-unsigned` if you really want unauthenticated deploys (anyone who can reach the port can trigger them).';
+
+export interface ServeOptions {
+  port?: string;
+  allowUnsigned?: boolean;
+}
 
 interface DeployJob {
   config: DeployConfig;
@@ -30,9 +40,12 @@ interface ServeContext {
   repo: string;
   queue: DeployQueue<DeployJob>;
   isShuttingDown: () => boolean;
+  allowUnsigned: boolean;
+  /** Set after the first "webhook secret required" refusal, so later ones log a short line. */
+  secretRequiredLogged: boolean;
 }
 
-export async function serveCommand(options: { port?: string }): Promise<void> {
+export async function serveCommand(options: ServeOptions): Promise<void> {
   try {
     const config = configService.getConfig();
     const server = config.server;
@@ -50,13 +63,30 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
     const deployBranch = config.repository?.branch || 'main';
     const repo = config.repository ? `${config.repository.owner}/${config.repository.name}` : '';
     const deployConfig = configService.getDeployConfig();
+    const allowUnsigned = options.allowUnsigned === true;
+
+    const auth = decideDeployAuth({ deployConfigured: !!deployConfig, hasSecret: isSecretSet(secret), allowUnsigned });
+    if (auth === 'secret-required') {
+      throw new CLIError('A deploy command is configured but no webhook secret is saved.', [
+        SET_SECRET_SUGGESTION,
+        ALLOW_UNSIGNED_SUGGESTION,
+      ]);
+    }
 
     console.log(chalk.bold.magenta('\n🚀 Starting webhook server\n'));
     console.log(chalk.dim(`   route:  ${route}`));
     console.log(chalk.dim(`   port:   ${port}`));
     console.log(chalk.dim(`   branch: ${deployBranch} (push here runs the deploy command)`));
     console.log(chalk.dim(`   deploy: ${deployConfig ? deployConfig.command : 'not configured (run `auto-cicd-cli config set-deploy`)'}`));
-    console.log(chalk.dim(`   secret: ${secret ? 'configured' : 'not set (signatures will not be verified)'}\n`));
+    console.log(chalk.dim(`   secret: ${isSecretSet(secret) ? 'configured' : 'not set (signatures will not be verified)'}\n`));
+
+    if (auth === 'unsigned-allowed') {
+      console.log(chalk.bold.yellow('⚠  WARNING: --allow-unsigned is set and no webhook secret is saved.'));
+      console.log(chalk.bold.yellow('⚠  Requests are NOT verified: anyone who can reach this port can trigger deploys.'));
+      console.log(chalk.yellow(`   ${SET_SECRET_SUGGESTION}\n`));
+    } else if (auth === 'unverified-no-deploy') {
+      console.log(chalk.dim('   Requests are not verified (no webhook secret saved). No deploy command is configured.\n'));
+    }
 
     // Shared by every deploy: a second Ctrl+C aborts whatever is running.
     const abortController = new AbortController();
@@ -79,7 +109,16 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
     );
 
     const httpServer = createServer(
-      createRequestHandler({ route, secret, deployBranch, repo, queue, isShuttingDown: () => shuttingDown }),
+      createRequestHandler({
+        route,
+        secret,
+        deployBranch,
+        repo,
+        queue,
+        isShuttingDown: () => shuttingDown,
+        allowUnsigned,
+        secretRequiredLogged: false,
+      }),
     );
     await listen(httpServer, port);
 
@@ -110,7 +149,7 @@ export async function serveCommand(options: { port?: string }): Promise<void> {
         if (queue.isRunning) {
           const timeout = runningJob ? ` (timeout ${runningJob.config.timeoutSeconds}s)` : '';
           console.log(chalk.yellow(`    Waiting for the running deploy to finish${timeout}.`));
-          console.log(chalk.yellow('    Press Ctrl+C again to abort it.'));
+          if (sig === 'SIGINT') console.log(chalk.yellow('    Press Ctrl+C again to abort it.'));
           void queue.whenIdle().then(() => console.log(chalk.dim('Deploy finished; exiting.')));
         }
         return;
@@ -184,7 +223,7 @@ function sendJson(
 
 function sendInternalError(res: ServerResponse, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err);
-  console.log(chalk.red(`    internal error: ${msg}`));
+  console.log(chalk.red(`    internal error: ${sanitizeForLog(msg)}`));
   if (!res.headersSent) {
     sendJson(res, 500, { error: 'internal error' });
   } else if (!res.writableEnded) {
@@ -203,20 +242,21 @@ function rejectTooLarge(req: IncomingMessage, res: ServerResponse): void {
 function createRequestHandler(ctx: ServeContext) {
   return (req: IncomingMessage, res: ServerResponse): void => {
     try {
-      console.log(chalk.bold.blue(`\n--> ${req.method} ${req.url}`));
+      // Everything request-derived is sanitized before printing: it is untrusted until verified.
+      console.log(chalk.bold.blue(`\n--> ${sanitizeForLog(req.method)} ${sanitizeForLog(req.url)}`));
 
       // While shutting down, don't keep connections alive so the server can close quickly.
       if (ctx.isShuttingDown()) res.setHeader('Connection', 'close');
 
       if (req.method !== 'POST') {
-        console.log(chalk.red(`    method ${req.method} not allowed`));
+        console.log(chalk.red(`    method ${sanitizeForLog(req.method)} not allowed`));
         sendJson(res, 405, { error: 'method not allowed' }, { Allow: 'POST' });
         req.resume();
         return;
       }
 
       if (!matchesRoute(req.url, ctx.route)) {
-        console.log(chalk.red(`    no route configured for ${req.url}`));
+        console.log(chalk.red(`    no route configured for ${sanitizeForLog(req.url)}`));
         sendJson(res, 404, { error: 'not found' });
         req.resume();
         return;
@@ -244,7 +284,7 @@ function createRequestHandler(ctx: ServeContext) {
       });
 
       req.on('error', (err: Error) => {
-        console.log(chalk.red(`    request error: ${err.message}`));
+        console.log(chalk.red(`    request error: ${sanitizeForLog(err.message)}`));
       });
 
       req.on('end', () => {
@@ -269,9 +309,10 @@ function handleDelivery(req: IncomingMessage, res: ServerResponse, rawBody: Buff
     typeof deliveryHeader === 'string' && DELIVERY_ID_PATTERN.test(deliveryHeader) ? deliveryHeader : undefined;
   const signature = req.headers['x-hub-signature-256'] as string | undefined;
 
-  console.log(chalk.dim(`    event: ${eventName ?? '(no event header)'}  delivery: ${delivery ?? '(none)'}`));
+  const eventLabel = eventHeader === undefined ? '(no event header)' : sanitizeForLog(eventHeader) || '(empty)';
+  console.log(chalk.dim(`    event: ${eventLabel}  delivery: ${sanitizeForLog(delivery ?? '(none)')}`));
 
-  if (ctx.secret) {
+  if (isSecretSet(ctx.secret)) {
     const valid = verifySignature(rawBody, ctx.secret, signature);
     console.log(valid ? chalk.green('    signature: valid') : chalk.red('    signature: INVALID'));
     if (!valid) {
@@ -313,7 +354,8 @@ function handleDelivery(req: IncomingMessage, res: ServerResponse, rawBody: Buff
     } else if (payload.ref === `refs/heads/${ctx.deployBranch}` && payload.deleted === true) {
       console.log(chalk.dim(`    deletion of '${ctx.deployBranch}' ignored`));
     } else {
-      console.log(chalk.dim(`    push to '${pushedBranch}' ignored (watching '${ctx.deployBranch}')`));
+      // Unverified when --allow-unsigned (or no secret) is in effect, so sanitize it.
+      console.log(chalk.dim(`    push to '${sanitizeForLog(pushedBranch)}' ignored (watching '${ctx.deployBranch}')`));
     }
   }
 
@@ -343,6 +385,26 @@ function handleDeployablePush(
   if (!deployConfig) {
     console.log(chalk.dim(`    no deploy command configured. ${SET_DEPLOY_HINT}`));
     sendJson(res, 200, { ok: true, deploy: 'not-configured' });
+    return;
+  }
+
+  // The deploy config is read per push, so a deploy command added after startup is caught here.
+  const auth = decideDeployAuth({
+    deployConfigured: true,
+    hasSecret: isSecretSet(ctx.secret),
+    allowUnsigned: ctx.allowUnsigned,
+  });
+  if (auth === 'secret-required') {
+    if (!ctx.secretRequiredLogged) {
+      ctx.secretRequiredLogged = true;
+      logger.error(
+        'Deploy refused: a deploy command is configured but no webhook secret is saved. ' +
+          'Set a secret (`auto-cicd-cli setup` or `webhook create`) and restart serve, or restart it with `--allow-unsigned`.',
+      );
+    } else {
+      console.log(chalk.dim('    deploy refused: webhook secret required (see the first error above)'));
+    }
+    sendJson(res, 503, { error: 'webhook secret required' });
     return;
   }
 

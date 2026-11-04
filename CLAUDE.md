@@ -10,7 +10,7 @@ Guidance for AI coding agents working in this repository.
 3. Collects VPS settings (host, protocol, port, route, optional secret) and builds a webhook URL.
 4. Creates/updates/deletes a GitHub repo webhook (with duplicate detection).
 5. Runs `serve`, an HTTP receiver on the VPS that verifies signatures and detects pushes to a deploy branch.
-6. On a matching push, runs the deploy command saved with `config set-deploy`. It runs without a shell, through an in-memory queue (one running, at most one pending). Ctrl+C shuts down gracefully: the first waits for the running deploy, the second aborts it. If no deploy command is configured, `serve` only logs the push and a hint.
+6. On a matching push, runs the deploy command saved with `config set-deploy`. It runs without a shell, through an in-memory queue (one running, at most one pending). Ctrl+C shuts down gracefully: the first waits for the running deploy, the second aborts it. If no deploy command is configured, `serve` only logs the push and a hint. A deploy command requires a saved webhook secret unless `serve --allow-unsigned` is used.
 
 ## Deeper context (read on demand)
 

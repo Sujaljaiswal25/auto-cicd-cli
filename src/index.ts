@@ -14,7 +14,7 @@ import {
 } from './commands/config.js';
 import { webhookCreateCommand } from './commands/webhook.js';
 import { setupCommand } from './commands/setup.js';
-import { serveCommand } from './commands/serve.js';
+import { serveCommand, ServeOptions } from './commands/serve.js';
 import { logger } from './utils/logger.js';
 import { CLIError } from './utils/errors.js';
 
@@ -65,7 +65,8 @@ program
   .command('serve')
   .description('Start the webhook server that receives and logs GitHub events')
   .option('-p, --port <port>', 'Port to listen on (overrides saved config)')
-  .action(async (options: { port?: string }) => {
+  .option('--allow-unsigned', 'Run deploys for unsigned requests when no webhook secret is saved (unsafe)')
+  .action(async (options: ServeOptions) => {
     await serveCommand(options);
   });
 

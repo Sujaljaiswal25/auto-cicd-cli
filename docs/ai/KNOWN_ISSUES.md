@@ -17,7 +17,6 @@ Numbers are stable IDs. Fixed items are removed, not renumbered.
 - Setup wizard step numbers skip `2` when the user is already logged in (1 → 3 → 4 …).
 - `setup.ts` dynamically imports `select` from `@inquirer/prompts` even though it's a static dependency elsewhere.
 - In `setPortCommand`, `portSchema.safeParse(NaN)` already fails, so the `Number.isNaN` check is redundant.
-- `README.md` shows an error format with a "Reason:" header that `logger.error` doesn't actually produce.
 - `logout` reports success even when no credentials existed.
 
 ## Duplication (refactor candidates)
@@ -35,7 +34,9 @@ Numbers are stable IDs. Fixed items are removed, not renumbered.
 - The deploy queue lives in memory. A pending or running deploy is lost when `serve` restarts or crashes, so redeliver the push from GitHub's Recent Deliveries.
 - Deploy output is not persisted. It only goes to `serve`'s stdout, so capture it with your process manager or redirect it.
 - Deploys run as the OS user running `serve`, with that user's full environment and permissions. There is no sandboxing or privilege drop.
-- **Without a webhook secret, anyone who can reach the port can trigger a deploy.** `serve` accepts unsigned requests and queues a deploy for any well-formed push to the deploy branch. It does not warn about this today. Fix idea: warn at startup when a deploy command is configured but no secret is set.
+- **`serve --allow-unsigned` lets anyone who can reach the port trigger a deploy.** Without a secret, `serve` refuses to run a deploy command (startup error, or `503` per push if the command was added later) unless `--allow-unsigned` is passed. With the flag it accepts unsigned requests and queues a deploy for any well-formed push to the deploy branch, with only a startup warning.
+- **The webhook secret is read once at startup.** Saving or changing a secret while `serve` runs has no effect until it is restarted (pushes keep getting `503 webhook secret required` if there was none at startup).
+- **A whitespace-only webhook secret counts as set.** `isSecretSet` is plain truthiness (no trim), matching how signature verification is enabled. Neither `setup` nor `serve` rejects such a secret.
 - No deploy history or status endpoint. The only record of a deploy's result is the final status line on stdout.
 - `AUTO_CICD_COMMIT` is unset when `after` in the payload isn't a 40-char lowercase hex SHA (or is all zeros). Scripts using `set -u` must write `${AUTO_CICD_COMMIT:-}`.
 - `serve` prints every parsed payload to stdout (`JSON.stringify(payload)`). Payloads aren't secret, but they include repo, committer and commit details, so be careful where those logs end up.
