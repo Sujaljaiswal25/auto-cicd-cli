@@ -13,93 +13,424 @@
 
 ---
 
-## What is auto-cicd-cli?
+## What does it do?
 
-A production-ready **Node.js + TypeScript** CLI tool that handles the full lifecycle of connecting your GitHub repository to your VPS:
+`auto-cicd-cli` sets up automatic deployments for your project:
 
-1. **Authenticate** with GitHub using secure OAuth Device Flow (no tokens in code).
-2. **Select** a repository interactively or by name.
-3. **Configure** your VPS IP/domain, port, route, and protocol.
-4. **Create** a GitHub webhook automatically — with duplicate detection.
-5. **Receive** webhook events on your server with signature verification.
+1. You log in to GitHub and pick a repository.
+2. The CLI creates the GitHub webhook for you.
+3. You run the receiver on your VPS.
+4. Every time you push to your deploy branch (e.g. `main`), your VPS runs your deploy script.
 
-One command to set it all up:
-
-```bash
-auto-cicd-cli setup
-```
+No YAML files, no CI service, no copy-pasting tokens.
 
 ---
 
 ## Table of Contents
 
-- [Quick Start](#quick-start)
+- [Requirements](#requirements)
 - [Installation](#installation)
+- [Quick Start](#quick-start)
+- [VPS Setup Guide (step by step)](#vps-setup-guide-step-by-step)
 - [Commands Reference](#commands-reference)
-- [Setup Wizard Walkthrough](#setup-wizard-walkthrough)
-- [Webhook Server](#webhook-server)
-- [GitHub OAuth App Setup](#github-oauth-app-setup)
-- [Authentication Flow](#authentication-flow)
-- [Webhook URL Generation](#webhook-url-generation)
-- [Configuration Storage](#configuration-storage)
-- [Security Model](#security-model)
-- [Project Architecture](#project-architecture)
-- [Development](#development)
-- [License](#license)
+- [Writing a Deploy Script](#writing-a-deploy-script)
+- [Changing Settings Later](#changing-settings-later)
+- [Troubleshooting](#troubleshooting)
+- [FAQ](#faq)
+
 
 ---
 
-## Quick Start
+## Requirements
 
-```bash
-# Install globally
-npm install -g auto-cicd-cli
-
-# Run the interactive setup wizard
-auto-cicd-cli setup
-
-# Start the webhook receiver on your VPS
-auto-cicd-cli serve -p 3000
-```
-
-That's it. Push to your repository and watch the events roll in.
+- **Node.js 20** or newer
+- A **Linux VPS** with a public IP or a domain
+- A **GitHub repository** where you are an admin
 
 ---
 
 ## Installation
 
-### From npm (recommended)
-
 ```bash
 npm install -g auto-cicd-cli
 ```
 
-### From source
-
-```bash
-git clone https://github.com/YashDevani-source/AirLock.git
-cd AirLock
-npm install
-npm run build
-npm link
-```
-
-### Verify installation
+Check that it works:
 
 ```bash
 auto-cicd-cli --version
 auto-cicd-cli --help
 ```
 
-> **Requires** Node.js v20.0.0 or higher.
+---
+
+## Quick Start
+
+Run these **on your VPS**:
+
+```bash
+npm install -g auto-cicd-cli                                    # 1. install
+auto-cicd-cli setup                                             # 2. log in, pick repo, create webhook
+auto-cicd-cli config set-deploy --cwd /srv/app -- ./deploy.sh   # 3. choose what runs on each push
+auto-cicd-cli serve                                             # 4. start listening for pushes
+```
+
+Push to `main` and watch your deploy run. 🎉
+
+New to servers? Follow the full guide below.
+
+---
+
+## VPS Setup Guide (step by step)
+
+> 💡 **Do every step on your VPS**, logged in as the same user the whole time. Logging in to GitHub over SSH works fine: you just open a link in your laptop's browser.
+
+The examples use these values. Replace them with your own:
+
+| Example | Meaning |
+|---------|---------|
+| `203.0.113.10` | Your VPS public IP |
+| `3000` | Port for receiving GitHub events |
+| `/github-webhook` | Webhook path |
+| `/srv/app` | Folder where your app lives |
+| `deploy` | Linux user that runs everything |
+| `main` | Branch that triggers a deploy |
+
+---
+
+### Step 1: Install Node.js and Git
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt-get install -y nodejs git
+node -v    # should show v20 or higher
+```
+
+---
+
+### Step 2: Create a deploy user (recommended)
+
+Don't run deployments as `root`. Create a separate user that owns your app folder:
+
+```bash
+sudo adduser --disabled-password --gecos "" deploy
+sudo mkdir -p /srv/app
+sudo chown deploy:deploy /srv/app
+```
+
+Switch to that user for the next steps:
+
+```bash
+sudo -iu deploy
+```
+
+---
+
+### Step 3: Install auto-cicd-cli
+
+```bash
+sudo npm install -g auto-cicd-cli
+auto-cicd-cli --version
+```
+
+---
+
+### Step 4: Clone your app
+
+**Public repo:**
+
+```bash
+git clone https://github.com/OWNER/REPO.git /srv/app
+```
+
+**Private repo:** create a deploy key so the VPS can pull your code:
+
+```bash
+ssh-keygen -t ed25519 -C "deploy@vps" -f ~/.ssh/id_ed25519 -N ""
+cat ~/.ssh/id_ed25519.pub
+```
+
+Copy the output, then on GitHub go to your repo → **Settings → Deploy keys → Add deploy key**, paste it and save. Then clone:
+
+```bash
+git clone git@github.com:OWNER/REPO.git /srv/app
+```
+
+> ✅ Make sure your app builds and runs by hand once before automating it.
+
+---
+
+### Step 5: Open the port
+
+GitHub needs to reach your VPS on port `3000`:
+
+```bash
+sudo ufw allow 3000/tcp
+```
+
+If your hosting provider (AWS, DigitalOcean, Hetzner, …) has its own firewall or security group, open port `3000` there too.
+
+---
+
+### Step 6: Run the setup wizard
+
+First, generate a secret. This keeps strangers from triggering your deploys:
+
+```bash
+openssl rand -hex 32
+```
+
+Copy the output, then run:
+
+```bash
+auto-cicd-cli setup
+```
+
+Answer the questions like this:
+
+| Question | Your answer |
+|----------|-------------|
+| GitHub login | Open **https://github.com/login/device**, type the code shown in the terminal, and approve. |
+| Select a repository | Pick your repo, or choose **Manually enter** and type `owner/repo`. |
+| VPS public IP or domain | `203.0.113.10` |
+| Protocol | **HTTP** (choose HTTPS only if you set up [Step 10](#step-10-optional-https-with-a-domain)) |
+| Custom port | `3000` |
+| Webhook route | `/github-webhook` |
+| Configure a secret? | **Yes**, then paste the secret you generated. |
+
+When it finishes, you'll see:
+
+```
+✓ Webhook Setup Complete!
+
+Webhook URL:
+  http://203.0.113.10:3000/github-webhook
+```
+
+Your deploy branch is `main` by default. To use a different one:
+
+```bash
+auto-cicd-cli config set-branch production
+```
+
+---
+
+### Step 7: Create a deploy script
+
+This script runs every time you push. Create it:
+
+```bash
+nano /srv/app/deploy.sh
+```
+
+Example for a Node.js app using `pm2`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+git pull --ff-only
+npm ci
+npm run build
+pm2 restart my-app
+```
+
+Make it executable and save it as your deploy command:
+
+```bash
+chmod +x /srv/app/deploy.sh
+auto-cicd-cli config set-deploy --cwd /srv/app -- ./deploy.sh
+```
+
+More examples: [Writing a Deploy Script](#writing-a-deploy-script).
+
+---
+
+### Step 8: Test it
+
+Start the receiver:
+
+```bash
+auto-cicd-cli serve
+```
+
+You should see:
+
+```
+🚀 Starting webhook server
+
+   route:  /github-webhook
+   port:   3000
+   branch: main (push here runs the deploy command)
+   deploy: ./deploy.sh
+   secret: configured
+
+Webhook server listening on http://0.0.0.0:3000/github-webhook
+Waiting for GitHub events... (Ctrl+C to stop)
+```
+
+Now push a commit to `main`. Within a few seconds you'll see:
+
+```
+>>> Push to 'main' detected
+>>> Deploy started: 4f2a9c1 on 'main'
+[deploy] Already up to date.
+[deploy] ...
+<<< Deploy succeeded (exit 0, 8.4s)
+```
+
+🎉 It works! Press **Ctrl+C** to stop, then continue to Step 9 so it keeps running on its own.
+
+---
+
+### Step 9: Keep it running 24/7
+
+Run it as a system service so it survives logouts and reboots.
+
+Find where the CLI is installed:
+
+```bash
+which auto-cicd-cli     # e.g. /usr/bin/auto-cicd-cli
+```
+
+Create a service file:
+
+```bash
+sudo nano /etc/systemd/system/auto-cicd.service
+```
+
+Paste this (change `User`, `WorkingDirectory` and the path in `ExecStart` if yours differ):
+
+```ini
+[Unit]
+Description=auto-cicd-cli webhook receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=deploy
+WorkingDirectory=/srv/app
+ExecStart=/usr/bin/auto-cicd-cli serve -p 3000
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=660
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> ⚠️ `User=` must be the **same user** who ran `auto-cicd-cli setup`, or the service won't find your settings.
+
+Start it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now auto-cicd
+```
+
+Useful service commands:
+
+```bash
+sudo systemctl status auto-cicd     # is it running?
+journalctl -u auto-cicd -f          # live logs, including deploy output
+sudo systemctl restart auto-cicd    # restart after changing settings
+sudo systemctl stop auto-cicd       # stop it
+```
+
+<details>
+<summary><b>Prefer pm2 instead?</b></summary>
+
+```bash
+pm2 start "auto-cicd-cli serve -p 3000" --name webhook-server --kill-timeout 660000
+pm2 save
+pm2 startup        # run the command it prints, so it starts on boot
+pm2 logs webhook-server
+```
+
+</details>
+
+---
+
+### Step 10 (optional): HTTPS with a domain
+
+Use this if you want `https://hooks.example.com/github-webhook` instead of an IP and port.
+
+1. Point your domain to the VPS, and open ports 80 and 443:
+
+   ```bash
+   sudo ufw allow 80/tcp
+   sudo ufw allow 443/tcp
+   ```
+
+2. Install Nginx and Certbot:
+
+   ```bash
+   sudo apt-get install -y nginx certbot python3-certbot-nginx
+   ```
+
+3. Create `/etc/nginx/sites-available/auto-cicd`:
+
+   ```nginx
+   server {
+       server_name hooks.example.com;
+
+       location /github-webhook {
+           proxy_pass http://127.0.0.1:3000;
+           proxy_set_header Host $host;
+           client_max_body_size 5m;
+       }
+   }
+   ```
+
+4. Enable it and get a free certificate:
+
+   ```bash
+   sudo ln -s /etc/nginx/sites-available/auto-cicd /etc/nginx/sites-enabled/
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo certbot --nginx -d hooks.example.com
+   ```
+
+5. Update the webhook:
+
+   ```bash
+   auto-cicd-cli webhook create
+   ```
+
+   Answer: protocol **HTTPS**, host `hooks.example.com`, port **empty**, route `/github-webhook`, enter your secret again, and choose **Update** when asked about the existing webhook.
+
+6. Keep `-p 3000` in your service's `ExecStart`, then restart it:
+
+   ```bash
+   sudo systemctl restart auto-cicd
+   ```
+
+You can now close port 3000: `sudo ufw delete allow 3000/tcp`.
 
 ---
 
 ## Commands Reference
 
-### `auto-cicd-cli setup`
+| Command | What it does |
+|---------|--------------|
+| `auto-cicd-cli setup` | Full guided setup: login, repo, server settings, webhook |
+| `auto-cicd-cli login` | Log in to GitHub |
+| `auto-cicd-cli logout` | Log out and remove saved GitHub login |
+| `auto-cicd-cli status` | Show your current settings and webhook status |
+| `auto-cicd-cli webhook create` | Create or update the GitHub webhook |
+| `auto-cicd-cli serve` | Start listening for pushes and run deploys |
+| `auto-cicd-cli config set-ip <host>` | Save your VPS IP or domain |
+| `auto-cicd-cli config set-port <port>` | Save the port (`none` to clear) |
+| `auto-cicd-cli config set-route <route>` | Save the webhook path |
+| `auto-cicd-cli config set-branch <branch>` | Choose which branch triggers a deploy |
+| `auto-cicd-cli config set-deploy [options] -- <command>` | Choose what runs on each push |
+| `auto-cicd-cli config clear-deploy` | Remove the deploy command |
+| `auto-cicd-cli config clear-secret` | Remove the saved webhook secret |
 
-Run the complete interactive setup wizard. Walks you through authentication, repository selection, VPS configuration, and webhook creation in one flow.
+---
+
+### `setup`
+
+The easiest way to get started. Walks you through everything in one go.
 
 ```bash
 auto-cicd-cli setup
@@ -107,19 +438,15 @@ auto-cicd-cli setup
 
 ---
 
-### `auto-cicd-cli login`
-
-Authenticate with GitHub using the OAuth Device Authorization Flow.
+### `login` / `logout`
 
 ```bash
 auto-cicd-cli login
 ```
 
-The CLI will display a URL and a one-time code. Open the URL in your browser, enter the code, and authorize the app. No tokens are ever typed into the terminal.
+You'll see a link and a code:
 
 ```
-=== GitHub Authentication Required ===
-
 1. Please visit the authorization URL in your browser:
    https://github.com/login/device
 
@@ -128,98 +455,10 @@ The CLI will display a URL and a one-time code. Open the URL in your browser, en
 
 Waiting for authorization...
 
-✓ Logged in as: YashDevani-source
+✓ Logged in as: your-username
 ```
 
----
-
-### `auto-cicd-cli webhook create`
-
-Interactively create a GitHub webhook for a repository. Includes:
-
-- Repository selection (interactive list or manual `owner/repo` entry)
-- VPS IP/domain, protocol, port, and route configuration
-- Optional webhook secret for payload signature verification
-- Duplicate webhook detection (keep / update / delete & recreate)
-
-```bash
-auto-cicd-cli webhook create
-```
-
----
-
-### `auto-cicd-cli serve`
-
-Start the webhook receiver server on your VPS. Listens for incoming GitHub events, verifies signatures (if a secret is configured), and detects pushes to your deploy branch.
-
-```bash
-# Use the saved port from config
-auto-cicd-cli serve
-
-# Override port
-auto-cicd-cli serve -p 3000
-```
-
-Output:
-
-```
-🚀 Starting webhook server
-
-   route:  /github-webhook
-   port:   3000
-   branch: main (push here runs the deploy script)
-   secret: configured
-
-Webhook server listening on http://0.0.0.0:3000/github-webhook
-Waiting for GitHub events... (Ctrl+C to stop)
-
---> POST /github-webhook
-    event: push  delivery: abc-123
-    signature: valid
-
->>> Push to 'main' detected — deploy script hit!
-```
-
----
-
-### `auto-cicd-cli status`
-
-Display the current configuration and remote webhook status at a glance.
-
-```bash
-auto-cicd-cli status
-```
-
-```
-=== GitHub Webhook Automator Status ===
-
-Authenticated GitHub User: ✓ YashDevani-source
-Selected Repository:       YashDevani-source/ResumeAI
-VPS Host / Domain:         210.79.129.43:3000
-Webhook Route:             /resumeai
-Generated Webhook URL:     http://210.79.129.43:3000/resumeai
-Remote Webhook Status:     Active (Hook ID: #12345, Events: push, pull_request)
-```
-
----
-
-### `auto-cicd-cli config`
-
-Granular configuration commands to update individual settings without re-running the full setup.
-
-| Command | Description | Example |
-|---------|-------------|---------|
-| `config set-ip <host>` | Save VPS public IP or domain | `auto-cicd-cli config set-ip 210.79.129.43` |
-| `config set-port <port>` | Save custom port (`"none"` to clear) | `auto-cicd-cli config set-port 3000` |
-| `config set-route <route>` | Save webhook endpoint route | `auto-cicd-cli config set-route /github-webhook` |
-| `config set-branch <branch>` | Set deploy trigger branch | `auto-cicd-cli config set-branch main` |
-| `config clear-secret` | Remove saved webhook secret | `auto-cicd-cli config clear-secret` |
-
----
-
-### `auto-cicd-cli logout`
-
-Securely remove stored GitHub authentication credentials from your machine.
+Open the link on any device, enter the code and approve. To log out:
 
 ```bash
 auto-cicd-cli logout
@@ -227,358 +466,209 @@ auto-cicd-cli logout
 
 ---
 
-## Setup Wizard Walkthrough
+### `status`
 
-Running `auto-cicd-cli setup` walks you through the complete flow:
+Check your settings at any time:
+
+```bash
+auto-cicd-cli status
+```
 
 ```
-🚀 Starting GitHub Webhook Setup Wizard
-
-1. Checking GitHub authentication...
-   ✓ Logged in as YashDevani-source
-
-3. Repository Selection
-   Fetching accessible GitHub repositories...
-
-   Select a repository:
-   ❯ YashDevani-source/ResumeAI
-     YashDevani-source/AirLock
-     ➕ Manually enter repository (owner/repository)
-
-   ✓ Selected repository: YashDevani-source/ResumeAI
-
-4. Configure Server Settings
-   Enter your VPS public IP or domain name: 210.79.129.43
-   Select protocol: HTTP
-   Enter custom port: 3000
-   Enter webhook route: /resumeai
-   Configure a webhook secret? No
-
-   Generated Webhook URL:
-     http://210.79.129.43:3000/resumeai
-
-5. Checking existing repository webhooks...
-
-6. Creating GitHub webhook...
-   ✓ Webhook created successfully!
-
-✓ Webhook Setup Complete!
-
-Repository:
-  YashDevani-source/ResumeAI
-
-Webhook URL:
-  http://210.79.129.43:3000/resumeai
-
-Events:
-  - push
-  - pull_request
+Authenticated GitHub User: ✓ your-username
+Selected Repository:       your-username/my-app
+VPS Host / Domain:         203.0.113.10:3000
+Webhook Route:             /github-webhook
+Generated Webhook URL:     http://203.0.113.10:3000/github-webhook
+Remote Webhook Status:     Active
 ```
 
 ---
 
-## Webhook Server
+### `webhook create`
 
-The `serve` command starts an HTTP server on your VPS that:
-
-- **Listens** on the configured route and port for incoming GitHub webhook deliveries
-- **Verifies** payload signatures using HMAC-SHA256 (when a webhook secret is configured)
-- **Detects** push events to your deploy branch and logs a deploy trigger
-- **Auto-recovers** if the port is already in use (kills the stale process automatically)
-
-### Running on a VPS
+Create a webhook, or change an existing one (new IP, port, route or secret):
 
 ```bash
-# Install
-npm install -g auto-cicd-cli
+auto-cicd-cli webhook create
+```
 
-# Configure (or use `auto-cicd-cli setup`)
-auto-cicd-cli config set-ip 210.79.129.43
+If a webhook with the same URL already exists, you can **keep**, **update**, or **delete and recreate** it.
+
+> 💡 When updating, enter your secret again. Answering "No" to the secret question removes it.
+
+---
+
+### `serve`
+
+Start listening for pushes:
+
+```bash
+auto-cicd-cli serve             # use the saved port
+auto-cicd-cli serve -p 3000     # choose a port
+```
+
+| Option | Description |
+|--------|-------------|
+| `-p, --port <port>` | Port to listen on |
+| `--allow-unsigned` | Allow deploys without a webhook secret. **Not recommended:** anyone who finds your URL could trigger a deploy. |
+
+Stop it with **Ctrl+C**. If a deploy is running, it finishes first. Press **Ctrl+C** again to stop immediately.
+
+---
+
+### `config`
+
+Change a single setting without running the full setup again:
+
+```bash
+auto-cicd-cli config set-ip 203.0.113.10
 auto-cicd-cli config set-port 3000
-auto-cicd-cli config set-route /resumeai
+auto-cicd-cli config set-route /github-webhook
 auto-cicd-cli config set-branch main
-
-# Start the server
-auto-cicd-cli serve
+auto-cicd-cli config clear-secret
 ```
 
-### Running in the background
+> 💡 `set-ip`, `set-port` and `set-route` only change your local settings. Run `auto-cicd-cli webhook create` afterwards to update GitHub too.
 
-Use a process manager like `pm2` or `nohup`:
+#### `config set-deploy`
+
+Choose what runs on every push:
 
 ```bash
-# With pm2
-pm2 start "auto-cicd-cli serve -p 3000" --name webhook-server
+auto-cicd-cli config set-deploy --cwd /srv/app --timeout 900 -- ./deploy.sh
+```
 
-# With nohup
-nohup auto-cicd-cli serve -p 3000 > webhook.log 2>&1 &
+| Option | Description |
+|--------|-------------|
+| `--cwd <dir>` | Folder to run the command in (full path, e.g. `/srv/app`) |
+| `--timeout <seconds>` | Stop the deploy if it takes longer than this (10–3600, default 600) |
+
+Rules:
+
+- Put the options first, then `--`, then your command.
+- For anything with `&&`, pipes or variables, put it in a script (like `deploy.sh`) instead.
+- Running `set-deploy` again replaces the old command.
+
+To stop deploying (pushes will only be logged):
+
+```bash
+auto-cicd-cli config clear-deploy
 ```
 
 ---
 
-## GitHub OAuth App Setup
+## Writing a Deploy Script
 
-The CLI uses GitHub's **Device Authorization Flow** for secure, tokenless authentication. It works out of the box with a built-in Client ID, but you can also use your own:
+Your script runs inside the `--cwd` folder each time you push. These variables are available:
 
-### Using your own OAuth App (optional)
+| Variable | Example |
+|----------|---------|
+| `AUTO_CICD_REPO` | `your-username/my-app` |
+| `AUTO_CICD_BRANCH` | `main` |
+| `AUTO_CICD_COMMIT` | `4f2a9c1e...` (may be empty) |
 
-1. Go to [GitHub Developer Settings → OAuth Apps](https://github.com/settings/developers).
-2. Click **New OAuth App**.
-3. Fill in:
-   - **Application name**: `Auto CI/CD CLI`
-   - **Homepage URL**: `https://github.com/YashDevani-source/AirLock`
-   - **Authorization callback URL**: `https://github.com`
-4. Check **Enable Device Flow**.
-5. Copy the **Client ID** and set it:
+**Node.js app with pm2:**
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+echo "Deploying ${AUTO_CICD_COMMIT:-latest}"
+
+git pull --ff-only
+npm ci
+npm run build
+pm2 restart my-app
+```
+
+**Docker Compose app:**
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+git pull --ff-only
+docker compose up -d --build
+```
+
+**Static site:**
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+git pull --ff-only
+npm ci
+npm run build
+rsync -a --delete dist/ /var/www/my-site/
+```
+
+Tips:
+
+- ✅ Restart your app with `pm2`, `docker compose up -d` or `systemctl restart`.
+- ❌ Don't start it with a plain `&` at the end (e.g. `node server.js &`).
+- ❌ Don't put passwords or API keys in the deploy command. Keep them in your app's `.env` file on the VPS.
+- Remember `chmod +x deploy.sh`.
+
+---
+
+## Changing Settings Later
+
+| I want to… | Run |
+|------------|-----|
+| See my current settings | `auto-cicd-cli status` |
+| Change the deploy branch | `auto-cicd-cli config set-branch <branch>` |
+| Change the deploy command | `auto-cicd-cli config set-deploy --cwd /srv/app -- ./deploy.sh` |
+| Change IP, port, route or secret | `auto-cicd-cli webhook create` (choose **Update**) |
+| Pause deploys | `auto-cicd-cli config clear-deploy` |
+| Use a different GitHub account | `auto-cicd-cli logout`, then `auto-cicd-cli login` |
+
+After changing the port or secret, restart: `sudo systemctl restart auto-cicd`.
+
+---
+
+## Troubleshooting
+
+Start here: on GitHub open your repo → **Settings → Webhooks →** your webhook → **Recent Deliveries**. Click a delivery to see the response.
+
+| What you see | Fix |
+|--------------|-----|
+| *"failed to connect"* or timeout | Make sure `serve` is running (`sudo systemctl status auto-cicd`), the port is open in `ufw` **and** your hosting provider's firewall, and the IP is your VPS's public IP. |
+| `401` | The secret on GitHub doesn't match. Run `auto-cicd-cli webhook create`, choose **Update**, enter the same secret, then restart the service. |
+| `404` | The webhook path doesn't match. Compare the URL on GitHub with `auto-cicd-cli status`. |
+| `400` | On GitHub, edit the webhook and set **Content type** to `application/json`. |
+| `503 webhook secret required` | Set a secret with `auto-cicd-cli webhook create`, then restart the service. |
+| *"A deploy command is configured but no webhook secret is saved"* | Same as above. |
+| *"port already in use"* | Something else uses that port. Choose another with `-p`, or stop the other program. |
+| `200` but nothing deploys | You pushed to a different branch, or no deploy command is set. Check `auto-cicd-cli status`. |
+| `command not found` (npm, pm2, node) in deploy logs | Use full paths in `deploy.sh` (find them with `which npm`). |
+| `git pull` permission denied | Add a deploy key ([Step 4](#step-4-clone-your-app)). |
+| Service can't find your settings | `User=` in the service file must be the user who ran `setup`. |
+| A push was missed while the VPS was down | Open that delivery in **Recent Deliveries** and click **Redeliver**. |
+
+---
+
+## FAQ
+
+**Do I need to run this on my laptop or my VPS?**
+Your VPS. Run `setup`, `set-deploy` and `serve` all on the VPS, as the same user.
+
+**Is my GitHub token safe?**
+Yes. You log in through GitHub's website, so you never type a token. It's saved only on your machine and never shown in the output.
+
+**Can I deploy more than one branch?**
+One branch per setup. Change it any time with `auto-cicd-cli config set-branch <branch>`.
+
+**What if I push twice quickly?**
+The current deploy finishes, then the latest push is deployed.
+
+**Can I use my own GitHub OAuth app?**
+Yes, optionally. Create one at [GitHub Developer Settings](https://github.com/settings/developers) with **Enable Device Flow** checked, then:
 
 ```bash
 export GITHUB_CLIENT_ID=your_client_id_here
 ```
 
-Or add it to a `.env` file in your project root:
-
-```env
-GITHUB_CLIENT_ID=your_client_id_here
-```
-
-### Required OAuth Scopes
-
-The CLI requests these scopes during authentication:
-
-| Scope | Purpose |
-|-------|---------|
-| `repo` | Access private and public repositories |
-| `read:user` | Read authenticated user profile |
-| `admin:repo_hook` | Create and manage repository webhooks |
-
 ---
 
-## Authentication Flow
 
-```
-┌──────────────┐      ┌───────────────┐      ┌──────────────┐
-│   CLI Tool   │      │   GitHub API  │      │   Browser    │
-└──────┬───────┘      └───────┬───────┘      └──────┬───────┘
-       │                      │                      │
-       │  Request device code │                      │
-       │─────────────────────>│                      │
-       │                      │                      │
-       │  device_code +       │                      │
-       │  user_code + URL     │                      │
-       │<─────────────────────│                      │
-       │                      │                      │
-       │  Display code & URL to user                 │
-       │─────────────────────────────────────────────>│
-       │                      │                      │
-       │                      │  User enters code    │
-       │                      │<─────────────────────│
-       │                      │                      │
-       │  Poll for token      │                      │
-       │─────────────────────>│                      │
-       │                      │                      │
-       │  Access token        │                      │
-       │<─────────────────────│                      │
-       │                      │                      │
-       │  Store securely      │                      │
-       └──────────────────────┘                      │
-```
-
----
-
-## Webhook URL Generation
-
-The CLI constructs webhook URLs from your configuration:
-
-```
-protocol://host[:port]/route
-```
-
-### Route Normalization
-
-Routes are automatically normalized — both of these produce the same result:
-
-| Input | Normalized |
-|-------|-----------|
-| `github-webhook` | `/github-webhook` |
-| `/github-webhook/` | `/github-webhook` |
-| `api/v1/hook` | `/api/v1/hook` |
-
-### URL Examples
-
-| Protocol | Host | Port | Route | Generated URL |
-|----------|------|------|-------|---------------|
-| `http` | `123.45.67.89` | — | `/github-webhook` | `http://123.45.67.89/github-webhook` |
-| `http` | `210.79.129.43` | `3000` | `/resumeai` | `http://210.79.129.43:3000/resumeai` |
-| `https` | `example.com` | — | `/webhook` | `https://example.com/webhook` |
-| `https` | `server.dev` | `8443` | `/hooks/github` | `https://server.dev:8443/hooks/github` |
-
-> Default ports (80 for HTTP, 443 for HTTPS) are omitted from the URL automatically.
-
----
-
-## Configuration Storage
-
-Configuration is split into two isolated stores:
-
-### Non-sensitive configuration
-
-Stored in your OS config directory (managed by `conf`):
-
-```json
-{
-  "github": {
-    "username": "YashDevani-source"
-  },
-  "repository": {
-    "owner": "YashDevani-source",
-    "name": "ResumeAI",
-    "branch": "main"
-  },
-  "server": {
-    "protocol": "http",
-    "host": "210.79.129.43",
-    "port": 3000,
-    "route": "/resumeai"
-  }
-}
-```
-
-### Secrets (credentials)
-
-Stored in a separate file with **0600 permissions** (owner read/write only):
-
-- GitHub access token
-- Webhook secret (if configured)
-
-Secrets are **never** printed in CLI output, logs, or error messages.
-
----
-
-## Security Model
-
-| Principle | Implementation |
-|-----------|---------------|
-| **No hardcoded tokens** | OAuth Device Flow issues tokens dynamically |
-| **Credential isolation** | Secrets stored separately with `0600` file permissions |
-| **Secret masking** | Tokens and secrets are never printed in logs or output |
-| **Signature verification** | `serve` command verifies HMAC-SHA256 webhook signatures |
-| **Timing-safe comparison** | Uses `crypto.timingSafeEqual` to prevent timing attacks |
-| **Insecure protocol warnings** | Warns when HTTP is selected instead of HTTPS |
-| **Input validation** | All inputs validated with Zod schemas (IP, domain, port, route) |
-| **Least privilege scopes** | Only requests necessary GitHub OAuth scopes |
-
----
-
-## Project Architecture
-
-```
-src/
-├── index.ts                  # CLI entry point (Commander.js)
-├── commands/
-│   ├── login.ts              # GitHub OAuth Device Flow
-│   ├── logout.ts             # Credential removal
-│   ├── setup.ts              # Interactive setup wizard
-│   ├── status.ts             # Display current config & webhook status
-│   ├── webhook.ts            # Webhook create with duplicate detection
-│   ├── config.ts             # set-ip, set-port, set-route, set-branch, clear-secret
-│   └── serve.ts              # HTTP webhook receiver server
-├── services/
-│   ├── auth.service.ts       # GitHub OAuth + token verification
-│   ├── github.service.ts     # Repository fetching + permissions
-│   ├── webhook.service.ts    # Webhook CRUD via Octokit
-│   └── config.service.ts     # Configuration + credential storage
-├── config/
-│   └── schema.ts             # Zod validation schemas
-├── types/
-│   └── index.ts              # TypeScript interfaces
-└── utils/
-    ├── errors.ts             # Custom error classes (CLIError, GitHubAuthError, etc.)
-    ├── logger.ts             # Chalk-styled logging + secret masking
-    ├── url.ts                # URL building, route normalization, host validation
-    └── validation.ts         # Input validation helpers
-```
-
----
-
-## Development
-
-### Prerequisites
-
-- Node.js ≥ 20.0.0
-- npm ≥ 10
-
-### Setup
-
-```bash
-git clone https://github.com/YashDevani-source/AirLock.git
-cd AirLock
-npm install
-```
-
-### Scripts
-
-| Script | Description |
-|--------|-------------|
-| `npm run dev -- <command>` | Run CLI in development mode via `tsx` |
-| `npm run build` | Build production bundle with `tsup` |
-| `npm run type-check` | Run TypeScript strict type checking |
-| `npm test` | Run unit tests with Vitest |
-| `npm run test:watch` | Run tests in watch mode |
-| `npm run server` | Start webhook server in dev mode |
-
-### Running tests
-
-```bash
-npm test
-```
-
-Tests cover:
-
-- URL generation and route normalization
-- Host validation (IPv4, IPv6, domain)
-- Zod schema validation
-- Configuration persistence and credential isolation
-- Webhook duplicate detection
-- Webhook creation payload mapping
-
-### Publishing
-
-```bash
-npm version patch   # bump version
-npm publish         # builds automatically via prepublishOnly
-```
-
----
-
-## Error Handling
-
-The CLI provides actionable error messages with suggestions:
-
-```
-✗ Failed to create webhook
-
-Reason:
-You do not have admin permission for this repository.
-
-Try:
-  - Check repository admin permissions.
-  - Verify your GitHub OAuth scope includes "admin:repo_hook" or "repo".
-```
-
-Handled error scenarios include:
-
-- User cancels GitHub authorization
-- Invalid or expired access token
-- Repository not found or no access
-- Insufficient permissions for webhook management
-- Invalid VPS IP/domain or port
-- GitHub API rate limiting
-- Network failures
-- Duplicate webhook detection
-- Port already in use (auto-recovery)
-
----
-
-## License
-
-MIT © 2026 [YashDevani](https://github.com/YashDevani-source)

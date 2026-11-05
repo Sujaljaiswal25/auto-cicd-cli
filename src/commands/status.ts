@@ -44,7 +44,19 @@ export async function statusCommand(): Promise<void> {
     console.log(`${chalk.bold('Generated Webhook URL:')}     ${chalk.yellow('Not configured')}`);
   }
 
-  // 5. Existing Webhook Status
+  // 5. Deploy Configuration
+  const deploy = config.deploy;
+  if (deploy) {
+    const quote = (part: string): string => (part === '' || /[\s"']/.test(part) ? JSON.stringify(part) : part);
+    const commandLine = [deploy.command, ...deploy.args].map(quote).join(' ');
+    console.log(`${chalk.bold('Deploy Command:')}            ${chalk.white(commandLine)}`);
+    console.log(`${chalk.bold('Deploy Directory:')}          ${deploy.cwd ? chalk.white(deploy.cwd) : chalk.dim('(directory where `serve` is started)')}`);
+    console.log(`${chalk.bold('Deploy Timeout:')}            ${chalk.white(`${deploy.timeoutSeconds}s`)}`);
+  } else {
+    console.log(`${chalk.bold('Deploy Command:')}            ${chalk.yellow('Not configured')} ${chalk.dim('(Run `auto-cicd-cli config set-deploy <command> [args...]`)')}`);
+  }
+
+  // 6. Existing Webhook Status
   if (user && repo && repo.owner && repo.name && webhookUrl) {
     const spinner = ora('Checking remote GitHub webhook status...').start();
     try {

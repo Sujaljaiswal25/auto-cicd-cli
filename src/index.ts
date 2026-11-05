@@ -1,20 +1,32 @@
+import { createRequire } from 'node:module';
 import { Command } from 'commander';
 import { loginCommand } from './commands/login.js';
 import { logoutCommand } from './commands/logout.js';
 import { statusCommand } from './commands/status.js';
-import { setIpCommand, setRouteCommand, setPortCommand, clearSecretCommand, setBranchCommand } from './commands/config.js';
+import {
+  setIpCommand,
+  setRouteCommand,
+  setPortCommand,
+  clearSecretCommand,
+  setBranchCommand,
+  setDeployCommand,
+  clearDeployCommand,
+} from './commands/config.js';
 import { webhookCreateCommand } from './commands/webhook.js';
 import { setupCommand } from './commands/setup.js';
-import { serveCommand } from './commands/serve.js';
+import { serveCommand, ServeOptions } from './commands/serve.js';
 import { logger } from './utils/logger.js';
 import { CLIError } from './utils/errors.js';
+
+// '../package.json' resolves correctly from both src/index.ts (tsx) and dist/index.js (built).
+const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
 
 const program = new Command();
 
 program
   .name('auto-cicd-cli')
   .description('Production-ready CLI tool for GitHub authentication, repository webhook setup, and CI/CD pipeline management')
-  .version('1.0.0');
+  .version(version);
 
 // auto-cicd-cli login
 program
@@ -53,7 +65,8 @@ program
   .command('serve')
   .description('Start the webhook server that receives and logs GitHub events')
   .option('-p, --port <port>', 'Port to listen on (overrides saved config)')
-  .action(async (options: { port?: string }) => {
+  .option('--allow-unsigned', 'Run deploys for unsigned requests when no webhook secret is saved (unsafe)')
+  .action(async (options: ServeOptions) => {
     await serveCommand(options);
   });
 
@@ -111,6 +124,30 @@ configGroup
   .description('Save a custom port for the webhook URL (needed when your server is not on the protocol default port)')
   .action(async (port: string) => {
     await setPortCommand(port);
+  });
+
+configGroup
+  .command('set-deploy')
+  .argument('<command>', 'Executable to run on deploy, without a shell (e.g. npm, ./deploy.sh)')
+  .argument('[args...]', 'Arguments passed to the command (put -- before the command if any arg starts with a dash)')
+  .option('--cwd <dir>', 'Absolute working directory for the deploy command')
+  .option('--timeout <seconds>', 'Stop the deploy after this many seconds (10-3600, default 600)')
+  .description('Save the command that runs when a push to the deploy branch is received')
+  .addHelpText(
+    'after',
+    '\nOptions go before `--`, the command and its args after it:\n' +
+      '  $ auto-cicd-cli config set-deploy --cwd /srv/app --timeout 900 -- npm run deploy --prod\n' +
+      '  $ auto-cicd-cli config set-deploy ./deploy.sh\n',
+  )
+  .action(async (command: string, args: string[], options: { cwd?: string; timeout?: string }) => {
+    await setDeployCommand(command, args, options);
+  });
+
+configGroup
+  .command('clear-deploy')
+  .description('Remove the saved deploy command')
+  .action(async () => {
+    await clearDeployCommand();
   });
 
 // Global unhandled error handler
